@@ -1,0 +1,211 @@
+package com.example.dynamicisland
+
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.Path
+import android.os.SystemClock
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewOutlineProvider
+import kotlin.math.min
+import kotlin.math.sin
+
+fun View.roundCorners(radius: Float) {
+    clipToOutline = true
+    outlineProvider = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            outline.setRoundRect(0, 0, view.width, view.height, radius)
+        }
+    }
+}
+
+/** Prev / next / play / pause icons drawn by hand, so no image files are needed. */
+class IconView(ctx: Context) : View(ctx) {
+    enum class Type { PLAY, PAUSE, NEXT, PREV }
+
+    var type = Type.PLAY
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    /** White filled circle with a dark icon (used for the main play/pause button). */
+    var circle = false
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = Path()
+
+    init {
+        isClickable = true
+    }
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val m = min(w, h)
+        if (circle) {
+            paint.color = Color.WHITE
+            c.drawCircle(w / 2f, h / 2f, m / 2f, paint)
+        }
+        paint.color = if (circle) Color.BLACK else Color.WHITE
+        val s = if (circle) m * 0.42f else m * 0.5f
+        val l = (w - s) / 2f
+        val t = (h - s) / 2f
+        fun x(u: Float) = l + s * u
+        fun y(v: Float) = t + s * v
+        when (type) {
+            Type.PLAY -> {
+                path.reset()
+                path.moveTo(x(0.12f), y(0f))
+                path.lineTo(x(0.12f), y(1f))
+                path.lineTo(x(0.96f), y(0.5f))
+                path.close()
+                c.drawPath(path, paint)
+            }
+            Type.PAUSE -> {
+                val r = s * 0.1f
+                c.drawRoundRect(x(0.12f), y(0f), x(0.38f), y(1f), r, r, paint)
+                c.drawRoundRect(x(0.62f), y(0f), x(0.88f), y(1f), r, r, paint)
+            }
+            Type.NEXT -> {
+                path.reset()
+                path.moveTo(x(0f), y(0f))
+                path.lineTo(x(0f), y(1f))
+                path.lineTo(x(0.72f), y(0.5f))
+                path.close()
+                c.drawPath(path, paint)
+                c.drawRoundRect(x(0.84f), y(0f), x(1f), y(1f), s * 0.06f, s * 0.06f, paint)
+            }
+            Type.PREV -> {
+                path.reset()
+                path.moveTo(x(1f), y(0f))
+                path.lineTo(x(1f), y(1f))
+                path.lineTo(x(0.28f), y(0.5f))
+                path.close()
+                c.drawPath(path, paint)
+                c.drawRoundRect(x(0f), y(0f), x(0.16f), y(1f), s * 0.06f, s * 0.06f, paint)
+            }
+        }
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> animate().scaleX(0.85f).scaleY(0.85f).setDuration(80).start()
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL ->
+                animate().scaleX(1f).scaleY(1f).setDuration(120).start()
+        }
+        return super.onTouchEvent(e)
+    }
+}
+
+/** Little animated equaliser bars for the compact music state. */
+class EqView(ctx: Context) : View(ctx) {
+    var running = false
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    var color = Color.WHITE
+        set(v) {
+            field = v
+            paint.color = v
+            invalidate()
+        }
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
+    private val phases = floatArrayOf(0f, 1.7f, 3.1f, 4.4f)
+    private val speeds = floatArrayOf(5.2f, 7.1f, 4.3f, 6.2f)
+
+    override fun onDraw(c: Canvas) {
+        val n = 4
+        val gap = width * 0.14f
+        val barW = (width - gap * (n - 1)) / n
+        val t = SystemClock.uptimeMillis() / 1000f
+        for (i in 0 until n) {
+            val f = if (running) 0.25f + 0.75f * (0.5f + 0.5f * sin(t * speeds[i] + phases[i])) else 0.25f
+            val bh = height * f
+            val left = i * (barW + gap)
+            val top = (height - bh) / 2f
+            c.drawRoundRect(left, top, left + barW, top + bh, barW / 2f, barW / 2f, paint)
+        }
+        if (running) postInvalidateOnAnimation()
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (isVisible && running) postInvalidateOnAnimation()
+    }
+}
+
+/** Thin draggable progress bar. */
+class SeekView(ctx: Context) : View(ctx) {
+    var progress = 0f
+        set(v) {
+            field = v.coerceIn(0f, 1f)
+            invalidate()
+        }
+
+    var accent = Color.WHITE
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    var dragging = false
+        private set
+
+    var onScrub: ((Float) -> Unit)? = null
+    var onSeek: ((Float) -> Unit)? = null
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val d = resources.displayMetrics.density
+
+    override fun onDraw(c: Canvas) {
+        val th = (if (dragging) 6f else 4f) * d
+        val cy = height / 2f
+        val pad = 7f * d
+        val left = pad
+        val right = width - pad
+        paint.color = Color.argb(70, 255, 255, 255)
+        c.drawRoundRect(left, cy - th / 2f, right, cy + th / 2f, th / 2f, th / 2f, paint)
+        val x = left + (right - left) * progress
+        paint.color = accent
+        c.drawRoundRect(left, cy - th / 2f, x, cy + th / 2f, th / 2f, th / 2f, paint)
+        if (dragging) c.drawCircle(x, cy, 7f * d, paint)
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val pad = 7f * d
+        val frac = ((e.x - pad) / (width - 2 * pad)).coerceIn(0f, 1f)
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                dragging = true
+                progress = frac
+                onScrub?.invoke(frac)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                progress = frac
+                onScrub?.invoke(frac)
+            }
+            MotionEvent.ACTION_UP -> {
+                dragging = false
+                progress = frac
+                onSeek?.invoke(frac)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                dragging = false
+                invalidate()
+            }
+        }
+        return true
+    }
+}

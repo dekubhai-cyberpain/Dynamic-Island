@@ -2,9 +2,10 @@ package com.example.dynamicisland
 
 import android.app.Notification
 import android.content.ComponentName
-import android.media.MediaMetadata
+import android.graphics.Color
 import android.media.session.MediaController
 import android.media.session.MediaSessionManager
+import android.media.session.PlaybackState
 import android.os.Handler
 import android.os.Looper
 import android.service.notification.NotificationListenerService
@@ -12,55 +13,47 @@ import android.service.notification.StatusBarNotification
 
 class IslandNotificationListener : NotificationListenerService() {
 
+    companion object {
+        // Also shown on the app's status screen to help debugging.
+        @Volatile var connected = false
+        @Volatile var sessionCount = 0
+        @Volatile var lastTitle: String? = null
+
+        /** The media session the island should follow. The island service picks this up when it starts. */
+        @Volatile var controller: MediaController? = null
+    }
+
     private val handler = Handler(Looper.getMainLooper())
     private var msm: MediaSessionManager? = null
-    private var component: ComponentName? = null
-    private var current: MediaController? = null
-    private var lastKey: String? = null
 
     private val sessionsListener =
-        MediaSessionManager.OnActiveSessionsChangedListener { list -> attach(list?.firstOrNull()) }
+        MediaSessionManager.OnActiveSessionsChangedListener { list -> update(list) }
 
-    private val callback = object : MediaController.Callback() {
-        override fun onMetadataChanged(metadata: MediaMetadata?) = announce()
+    private fun update(list: List<MediaController>?) {
+        sessionCount = list?.size ?: 0
+        val pick = list?.firstOrNull { it.playbackState?.state == PlaybackState.STATE_PLAYING }
+            ?: list?.firstOrNull()
+        controller = pick
+        IslandService.instance?.attachController(pick)
     }
 
     override fun onListenerConnected() {
+        connected = true
         try {
             val m = getSystemService(MediaSessionManager::class.java)
             val c = ComponentName(this, IslandNotificationListener::class.java)
             msm = m
-            component = c
             m.addOnActiveSessionsChangedListener(sessionsListener, c, handler)
-            attach(m.getActiveSessions(c).firstOrNull())
+            update(m.getActiveSessions(c))
         } catch (_: SecurityException) {
         }
     }
 
     override fun onListenerDisconnected() {
+        connected = false
         msm?.removeOnActiveSessionsChangedListener(sessionsListener)
-        current?.unregisterCallback(callback)
-        current = null
-    }
-
-    private fun attach(controller: MediaController?) {
-        if (controller?.sessionToken == current?.sessionToken) return
-        current?.unregisterCallback(callback)
-        current = controller
-        controller?.registerCallback(callback, handler)
-        announce()
-    }
-
-    private fun announce() {
-        val c = current ?: return
-        val meta = c.metadata ?: return
-        val title = meta.getString(MediaMetadata.METADATA_KEY_TITLE) ?: return
-        val artist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)
-            ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
-        val key = "$title|$artist"
-        if (key == lastKey) return
-        lastKey = key
-        IslandService.instance?.showMedia(c, title, artist)
+        controller = null
+        IslandService.instance?.attachController(null)
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
@@ -71,6 +64,17 @@ class IslandNotificationListener : NotificationListenerService() {
         val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)
         val text = n.extras.getCharSequence(Notification.EXTRA_TEXT)
         if (title.isNullOrBlank() && text.isNullOrBlank()) return
-        IslandService.instance?.showNotification(title, text)
+
+        val icon = try {
+            val large = n.getLargeIcon()
+            if (large != null) {
+                large.loadDrawable(this)
+            } else {
+                n.getSmallIcon()?.loadDrawable(this)?.mutate()?.also { it.setTint(Color.WHITE) }
+            }
+        } catch (_: Exception) {
+            null
+        }
+        IslandService.instance?.showNotification(title, text, icon)
     }
 }
