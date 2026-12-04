@@ -95,6 +95,22 @@ class MainActivity : Activity() {
                 s.demoMedia()
             }
         })
+        col.addView(button("Test hotspot card") {
+            val s = IslandService.instance
+            if (s == null) {
+                Toast.makeText(this, "Accessibility service isn't running yet", Toast.LENGTH_SHORT).show()
+            } else {
+                s.demoHotspot()
+            }
+        })
+        col.addView(button("Demo: swipe through all cards") {
+            val s = IslandService.instance
+            if (s == null) {
+                Toast.makeText(this, "Accessibility service isn't running yet", Toast.LENGTH_SHORT).show()
+            } else {
+                s.demoAll()
+            }
+        })
         col.addView(TextView(this).apply {
             text = "\nAlignment: the red pill should exactly cover your camera hole."
             textSize = 16f
@@ -141,6 +157,8 @@ class MainActivity : Activity() {
             append(if (IslandNotificationListener.connected) "yes" else "no")
             append("\nActive media sessions: ")
             append(IslandNotificationListener.sessionCount)
+            append("\nHotspot detection: ")
+            append(IslandService.hotspotStatus)
             append("\nLast track seen: ")
             append(IslandNotificationListener.lastTitle ?: "none")
         }

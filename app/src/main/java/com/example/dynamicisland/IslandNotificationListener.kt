@@ -75,6 +75,10 @@ class IslandNotificationListener : NotificationListenerService() {
         } catch (_: Exception) {
             null
         }
-        IslandService.instance?.showNotification(title, text, icon)
+        IslandService.instance?.postNotification(sbn.key, title, text, icon, n.contentIntent)
+    }
+
+    override fun onNotificationRemoved(sbn: StatusBarNotification) {
+        IslandService.instance?.removeNotification(sbn.key)
     }
 }

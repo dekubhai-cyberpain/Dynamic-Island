@@ -8,10 +8,17 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.VelocityTracker
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewOutlineProvider
+import android.widget.FrameLayout
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.min
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 fun View.roundCorners(radius: Float) {
     clipToOutline = true
@@ -206,6 +213,169 @@ class SeekView(ctx: Context) : View(ctx) {
                 invalidate()
             }
         }
+        return true
+    }
+}
+
+
+/** Damped spring curve (0..1, overshoots) used for the bouncy morphing. */
+class Spring(private val zeta: Float, private val omega: Float) {
+    fun at(f: Float): Float {
+        if (f >= 1f) return 1f
+        if (f <= 0f) return 0f
+        val t = f // f is already 0..1 over the animation; omega is tuned for that range
+        val wd = omega * sqrt(1f - zeta * zeta)
+        val e = exp(-zeta * omega * t)
+        return 1f - e * (cos(wd * t) + (zeta * omega / wd) * sin(wd * t))
+    }
+}
+
+/** Radiating hotspot icon: a dot with ripples that expand and fade. */
+class HotspotView(ctx: Context) : View(ctx) {
+    var color = Color.rgb(90, 230, 150)
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    private val dot = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
+
+    override fun onDraw(c: Canvas) {
+        val cx = width / 2f
+        val cy = height / 2f
+        val m = min(width, height).toFloat()
+        val t = (SystemClock.uptimeMillis() % 1800L) / 1800f
+        dot.color = color
+        c.drawCircle(cx, cy, m * 0.12f, dot)
+        ring.strokeWidth = m * 0.07f
+        for (k in 0 until 3) {
+            val ph = (t + k / 3f) % 1f
+            ring.color = color
+            ring.alpha = ((1f - ph) * 255).toInt()
+            c.drawCircle(cx, cy, m * (0.2f + 0.28f * ph), ring)
+        }
+        postInvalidateOnAnimation()
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (isVisible) postInvalidateOnAnimation()
+    }
+}
+
+/** Page dots shown under an expanded card when there is more than one card. */
+class DotsView(ctx: Context) : View(ctx) {
+    private var count = 0
+    private var index = 0
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val d = resources.displayMetrics.density
+
+    fun set(count: Int, index: Int) {
+        if (this.count == count && this.index == index) return
+        val relayout = this.count != count
+        this.count = count
+        this.index = index
+        if (relayout) requestLayout()
+        invalidate()
+    }
+
+    override fun onMeasure(wSpec: Int, hSpec: Int) {
+        val w = if (count == 0) 1f else (count - 1) * 9f * d + 11f * d
+        setMeasuredDimension(w.toInt().coerceAtLeast(1), (5f * d).toInt())
+    }
+
+    override fun onDraw(c: Canvas) {
+        var x = 0f
+        for (i in 0 until count) {
+            val on = i == index
+            val w = if (on) 11f * d else 5f * d
+            paint.color = if (on) Color.WHITE else Color.argb(90, 255, 255, 255)
+            c.drawRoundRect(x, 0f, x + w, 5f * d, 2.5f * d, 2.5f * d, paint)
+            x += w + 4f * d
+        }
+    }
+}
+
+/**
+ * Root container. Detects horizontal swipes (switch card), vertical swipes (expand / collapse),
+ * taps, and press feedback. Children such as buttons and the seek bar still get their own touches.
+ */
+class SwipeFrame(ctx: Context) : FrameLayout(ctx) {
+    var onDrag: ((Float) -> Unit)? = null
+    var onRelease: ((Float, Float) -> Unit)? = null
+    var onVertical: ((Boolean) -> Unit)? = null
+    var onPress: ((Boolean) -> Unit)? = null
+
+    private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
+    private var downX = 0f
+    private var downY = 0f
+    private var axis = 0 // 0 = undecided, 1 = horizontal, 2 = vertical
+    private var tracker: VelocityTracker? = null
+
+    private fun begin(e: MotionEvent) {
+        downX = e.x
+        downY = e.y
+        axis = 0
+        tracker?.recycle()
+        tracker = VelocityTracker.obtain().also { it.addMovement(e) }
+    }
+
+    private fun decide(e: MotionEvent) {
+        val dx = e.x - downX
+        val dy = e.y - downY
+        if (abs(dx) > slop && abs(dx) > abs(dy)) axis = 1
+        else if (abs(dy) > slop && abs(dy) > abs(dx)) axis = 2
+    }
+
+    override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> begin(e)
+            MotionEvent.ACTION_MOVE -> {
+                tracker?.addMovement(e)
+                if (axis == 0) decide(e)
+                if (axis != 0) return true
+            }
+        }
+        return false
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                begin(e)
+                onPress?.invoke(true)
+            }
+            MotionEvent.ACTION_MOVE -> {
+                tracker?.addMovement(e)
+                if (axis == 0) decide(e)
+                if (axis == 1) onDrag?.invoke(e.x - downX)
+            }
+            MotionEvent.ACTION_UP -> {
+                tracker?.addMovement(e)
+                tracker?.computeCurrentVelocity(1000)
+                val vx = tracker?.xVelocity ?: 0f
+                val dx = e.x - downX
+                val dy = e.y - downY
+                onPress?.invoke(false)
+                when (axis) {
+                    1 -> onRelease?.invoke(dx, vx)
+                    2 -> if (abs(dy) > slop * 2) onVertical?.invoke(dy < 0)
+                    else -> performClick()
+                }
+                axis = 0
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                onPress?.invoke(false)
+                if (axis == 1) onRelease?.invoke(0f, 0f)
+                axis = 0
+            }
+        }
+        return true
+    }
+
+    override fun performClick(): Boolean {
+        super.performClick()
         return true
     }
 }
