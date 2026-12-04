@@ -1,0 +1,3 @@
+<resources>
+    <string name="service_description">Draws a Dynamic Island style pill around the camera cutout to show notifications and now-playing info.</string>
+</resources>
