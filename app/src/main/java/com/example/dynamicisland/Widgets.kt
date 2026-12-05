@@ -379,3 +379,102 @@ class SwipeFrame(ctx: Context) : FrameLayout(ctx) {
         return true
     }
 }
+
+/** Circular progress ring used for timers. */
+class RingView(ctx: Context) : View(ctx) {
+    var progress = 1f
+        set(v) {
+            field = v.coerceIn(0f, 1f)
+            invalidate()
+        }
+
+    var color = Color.rgb(255, 170, 60)
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val rect = android.graphics.RectF()
+
+    override fun onDraw(c: Canvas) {
+        val m = min(width, height).toFloat()
+        val sw = m * 0.14f
+        paint.strokeWidth = sw
+        val cx = width / 2f
+        val cy = height / 2f
+        val r = m / 2f - sw / 2f
+        rect.set(cx - r, cy - r, cx + r, cy + r)
+        paint.color = Color.argb(60, 255, 255, 255)
+        c.drawCircle(cx, cy, r, paint)
+        paint.color = color
+        c.drawArc(rect, -90f, 360f * progress, false, paint)
+    }
+}
+
+/** Little battery icon with a charge level and an optional lightning bolt. */
+class BatteryView(ctx: Context) : View(ctx) {
+    var level = 0
+        set(v) {
+            field = v.coerceIn(0, 100)
+            invalidate()
+        }
+
+    var charging = false
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = Path()
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val left = w * 0.06f
+        val right = w * 0.88f
+        val top = h * 0.2f
+        val bottom = h * 0.8f
+        val radius = (bottom - top) * 0.28f
+        val stroke = (bottom - top) * 0.09f
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = stroke
+        paint.color = Color.argb(200, 255, 255, 255)
+        c.drawRoundRect(left, top, right, bottom, radius, radius, paint)
+
+        paint.style = Paint.Style.FILL
+        c.drawRoundRect(right + stroke, h * 0.4f, w * 0.97f, h * 0.6f, stroke, stroke, paint)
+
+        val fillColor = when {
+            level <= 15 -> Color.rgb(235, 80, 80)
+            level <= 30 -> Color.rgb(255, 190, 60)
+            else -> Color.rgb(90, 230, 120)
+        }
+        paint.color = fillColor
+        val pad = stroke * 1.8f
+        val fillRight = left + pad + (right - left - pad * 2) * (level / 100f)
+        c.drawRoundRect(left + pad, top + pad, fillRight.coerceAtLeast(left + pad + 1f), bottom - pad, radius * 0.5f, radius * 0.5f, paint)
+
+        if (charging) {
+            val bw = right - left
+            val bh = bottom - top
+            fun x(u: Float) = left + bw * u
+            fun y(v: Float) = top + bh * v
+            path.reset()
+            path.moveTo(x(0.56f), y(0.08f))
+            path.lineTo(x(0.34f), y(0.56f))
+            path.lineTo(x(0.5f), y(0.56f))
+            path.lineTo(x(0.44f), y(0.94f))
+            path.lineTo(x(0.68f), y(0.4f))
+            path.lineTo(x(0.52f), y(0.4f))
+            path.close()
+            paint.color = Color.WHITE
+            c.drawPath(path, paint)
+        }
+    }
+}

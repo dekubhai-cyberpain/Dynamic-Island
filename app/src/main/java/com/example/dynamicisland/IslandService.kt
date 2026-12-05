@@ -5,8 +5,12 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
+import android.app.Notification
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -23,10 +27,15 @@ import android.media.MediaMetadata
 import android.media.session.MediaController
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.net.wifi.WifiClient
+import android.net.wifi.WifiManager
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.provider.Settings
 import android.text.TextUtils
 import android.view.Display
@@ -50,31 +59,48 @@ import kotlin.math.abs
 class IslandService : AccessibilityService() {
 
     companion object {
-        @Volatile
-        var instance: IslandService? = null
+        @Volatile var instance: IslandService? = null
 
-        @Volatile
-        var hotspotStatus = "unknown"
+        // Shown on the app's status screen so hotspot detection can be diagnosed.
+        @Volatile var hotspotStatus = "unknown"
+        @Volatile var hotspotIfaces = ""
+        @Volatile var softApInfo = "not tried"
 
         // Island modes
         private const val IDLE = 0      // plain pill hugging the camera
         private const val COMPACT = 1   // one activity shown as a small pill
         private const val EXPANDED = 2  // one activity shown as a full card
 
-        // Activities, in swipe order
+        // Activities, in swipe order. The numbers are also used by the settings screen.
         private const val A_MUSIC = 0
         private const val A_NOTIF = 1
         private const val A_HOT = 2
+        private const val A_TIMER = 3
+        private const val A_CHARGE = 4
+        private const val A_CALL = 5
+        private const val N = 6
+        private const val L = 12 // layers: N compact + N cards
 
         private const val DEMO_MUSIC = 1
         private const val DEMO_NOTIF = 2
         private const val DEMO_HOT = 4
+        private const val DEMO_TIMER = 8
+        private const val DEMO_CHARGE = 16
+        private const val DEMO_CALL = 32
 
         private const val MEDIA_HOLD_MS = 6000L
         private const val OTHER_HOLD_MS = 5000L
         private const val NOTIF_LIFETIME_MS = 40_000L
         private const val PAUSE_GRACE_MS = 60_000L
+        private const val CHARGE_SHOW_MS = 45_000L
+        private const val WIFI_AP_STATE_ENABLED = 13
+
         private val HOT_COLOR = Color.rgb(90, 230, 150)
+        private val TIMER_COLOR = Color.rgb(255, 170, 60)
+        private val TIMER_DONE_COLOR = Color.rgb(235, 80, 80)
+        private val CALL_GREEN = Color.rgb(46, 158, 91)
+        private val CALL_RED = Color.rgb(214, 69, 69)
+        private val CALL_GRAY = Color.rgb(58, 58, 58)
     }
 
     private class NotifEntry(
@@ -86,10 +112,29 @@ class IslandService : AccessibilityService() {
         val time: Long
     )
 
+    private class ClockTimer(
+        val key: String,
+        val label: String,
+        val whenMs: Long,
+        val countDown: Boolean,
+        val total: Long,
+        val intent: PendingIntent?
+    )
+
+    private class CallEntry(
+        val key: String,
+        val name: CharSequence?,
+        val icon: Drawable?,
+        val ringing: Boolean,
+        val whenMs: Long,
+        val actions: List<Notification.Action>,
+        val intent: PendingIntent?
+    )
+
     private lateinit var wm: WindowManager
     private lateinit var lp: WindowManager.LayoutParams
     private lateinit var root: SwipeFrame
-    private lateinit var allLayers: Array<View> // 0..2 compact (by activity), 3..5 cards (by activity)
+    private lateinit var allLayers: Array<View>
     private lateinit var dots: DotsView
 
     // compact views
@@ -99,6 +144,12 @@ class IslandService : AccessibilityService() {
     private lateinit var cNotifCount: TextView
     private lateinit var cHot: HotspotView
     private lateinit var cHotText: TextView
+    private lateinit var cRing: RingView
+    private lateinit var cTimerText: TextView
+    private lateinit var cBatt: BatteryView
+    private lateinit var cBattText: TextView
+    private lateinit var cCallIcon: ImageView
+    private lateinit var cCallText: TextView
 
     // music card
     private lateinit var mediaLayer: LinearLayout
@@ -125,10 +176,32 @@ class IslandService : AccessibilityService() {
     private lateinit var hTitle: TextView
     private lateinit var hSub: TextView
 
+    // timer card
+    private lateinit var timerLayer: LinearLayout
+    private lateinit var tRing: RingView
+    private lateinit var tLabel: TextView
+    private lateinit var tTime: TextView
+    private lateinit var tButtons: LinearLayout
+
+    // charging card
+    private lateinit var chargeLayer: LinearLayout
+    private lateinit var chBatt: BatteryView
+    private lateinit var chTitle: TextView
+    private lateinit var chSub: TextView
+
+    // call card
+    private lateinit var callLayer: LinearLayout
+    private lateinit var callIcon: ImageView
+    private lateinit var callName: TextView
+    private lateinit var callStatus: TextView
+    private lateinit var callBtn: Array<TextView>
+
     private val bg = GradientDrawable()
     private val handler = Handler(Looper.getMainLooper())
+    private val prefs by lazy { getSharedPreferences("island", MODE_PRIVATE) }
+    private val enabled = BooleanArray(N) { true }
     private var animator: ValueAnimator? = null
-    private val blurOf = FloatArray(6)
+    private val blurOf = FloatArray(L)
 
     // state
     private var mode = IDLE
@@ -153,6 +226,24 @@ class IslandService : AccessibilityService() {
     private var hotspotOn = false
     private var hotspotSince = 0L
     private var hotspotClients = 0
+    private var softApState: Int? = null
+    private var softApClients = 0
+
+    // timers
+    private var bTimerEnd = 0L      // built-in timer, elapsedRealtime; 0 = none
+    private var bTimerTotal = 0L
+    private var bTimerDoneUntil = 0L
+    private var clockTimer: ClockTimer? = null
+
+    // charging
+    private var pluggedIn = false
+    private var battFull = false
+    private var battPct = -1
+    private var chargeUntil = 0L
+    private var battInit = false
+
+    // calls
+    private var call: CallEntry? = null
 
     // geometry
     private var screenW = 0
@@ -180,20 +271,20 @@ class IslandService : AccessibilityService() {
 
     private val tick = object : Runnable {
         override fun run() {
-            if (mode != EXPANDED) return
-            when (cur) {
-                A_MUSIC -> updateProgress()
-                A_HOT -> bindHotspot()
-            }
-            handler.postDelayed(this, if (cur == A_MUSIC) 300L else 1000L)
+            if (mode == IDLE) return
+            if (mode == EXPANDED && cur == A_MUSIC) updateProgress()
+            if (presence(A_HOT)) bindHotspot()
+            if (presence(A_TIMER)) bindTimer()
+            if (presence(A_CALL)) bindCallTime()
+            if (presence(A_CHARGE)) bindCharge()
+            handler.postDelayed(this, if (mode == EXPANDED && cur == A_MUSIC) 300L else 500L)
         }
     }
 
     private val prune = object : Runnable {
         override fun run() {
             val now = SystemClock.elapsedRealtime()
-            val removed = notifs.removeAll { now - it.time > NOTIF_LIFETIME_MS }
-            if (removed) {
+            if (notifs.removeAll { now - it.time > NOTIF_LIFETIME_MS }) {
                 bindNotif()
                 sync(false)
             }
@@ -205,24 +296,43 @@ class IslandService : AccessibilityService() {
 
     private val demoEnd = Runnable {
         demo = 0
-        bindNotif()
+        bindAll()
         sync(false)
     }
 
     private val hotspotPoll = object : Runnable {
         override fun run() {
-            val iface = detectHotspot()
-            val on = iface != null
-            hotspotStatus = if (on) "on ($iface)" else "off"
-            hotspotClients = if (iface != null) countClients(iface) else 0
-            if (on != hotspotOn) {
-                hotspotOn = on
-                if (on) hotspotSince = SystemClock.elapsedRealtime()
-                bindHotspot()
-                sync(false)
-                if (on) popUp(A_HOT)
-            }
+            evaluateHotspot()
             handler.postDelayed(this, 3000L)
+        }
+    }
+
+    private val timerFinish = Runnable {
+        val now = SystemClock.elapsedRealtime()
+        if (bTimerEnd > 0 && now + 150 >= bTimerEnd) {
+            bTimerDoneUntil = now + 8000L
+            bindTimer()
+            buzz()
+            popUp(A_TIMER)
+            handler.postDelayed(recheck, 8300L)
+        }
+    }
+
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent != null) onBattery(intent)
+        }
+    }
+
+    private val softCb = object : WifiManager.SoftApCallback {
+        override fun onStateChanged(state: Int, failureReason: Int) {
+            softApState = state
+            evaluateHotspot()
+        }
+
+        override fun onConnectedClientsChanged(clients: List<WifiClient>) {
+            softApClients = clients.size
+            evaluateHotspot()
         }
     }
 
@@ -232,6 +342,7 @@ class IslandService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        loadSettings()
 
         screenW = wm.currentWindowMetrics.bounds.width()
         expandedW = minOf(screenW - dp(24), dp(380))
@@ -274,7 +385,9 @@ class IslandService : AccessibilityService() {
         }
 
         attachController(IslandNotificationListener.controller)
+        registerSoftAp()
         handler.post(hotspotPoll)
+        registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let { onBattery(it) }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
@@ -295,8 +408,28 @@ class IslandService : AccessibilityService() {
         handler.removeCallbacksAndMessages(null)
         animator?.cancel()
         controller?.unregisterCallback(mediaCb)
+        try {
+            unregisterReceiver(batteryReceiver)
+        } catch (_: Exception) {
+        }
+        try {
+            applicationContext.getSystemService(WifiManager::class.java).unregisterSoftApCallback(softCb)
+        } catch (_: Exception) {
+        }
         if (::root.isInitialized && root.isAttachedToWindow) wm.removeView(root)
         return super.onUnbind(intent)
+    }
+
+    private fun loadSettings() {
+        for (i in 0 until N) enabled[i] = prefs.getBoolean("show_$i", true)
+    }
+
+    /** Called by the settings screen when a "show this card" switch changes. */
+    fun reloadSettings() {
+        handler.post {
+            loadSettings()
+            sync(false)
+        }
     }
 
     // ---------------------------------------------------------------- geometry
@@ -323,11 +456,10 @@ class IslandService : AccessibilityService() {
     }
 
     private fun computeCollapsed() {
-        val p = getSharedPreferences("island", MODE_PRIVATE)
-        collapsedW = (baseW + dp(p.getInt("w", 0))).coerceAtLeast(dp(20))
-        collapsedH = (baseH + dp(p.getInt("h", 0))).coerceAtLeast(dp(10))
-        cutoutX = baseX + dp(p.getInt("x", 0))
-        topY = (baseY + dp(p.getInt("y", 0))).coerceAtLeast(0)
+        collapsedW = (baseW + dp(prefs.getInt("w", 0))).coerceAtLeast(dp(20))
+        collapsedH = (baseH + dp(prefs.getInt("h", 0))).coerceAtLeast(dp(10))
+        cutoutX = baseX + dp(prefs.getInt("x", 0))
+        topY = (baseY + dp(prefs.getInt("y", 0))).coerceAtLeast(0)
     }
 
     private fun targetW(m: Int) = when (m) {
@@ -336,11 +468,13 @@ class IslandService : AccessibilityService() {
         else -> expandedW
     }
 
-    private fun targetH(m: Int, a: Int) = when {
-        m != EXPANDED -> collapsedH
-        a == A_MUSIC -> collapsedH + dp(184)
-        a == A_NOTIF -> collapsedH + dp(100)
-        else -> collapsedH + dp(92)
+    private fun targetH(m: Int, a: Int) = if (m != EXPANDED) collapsedH else collapsedH + when (a) {
+        A_MUSIC -> dp(184)
+        A_NOTIF -> dp(100)
+        A_HOT -> dp(92)
+        A_TIMER -> dp(100)
+        A_CHARGE -> dp(96)
+        else -> dp(150)
     }
 
     private fun targetX(m: Int) = if (m == EXPANDED) 0 else cutoutX
@@ -348,18 +482,19 @@ class IslandService : AccessibilityService() {
     private fun targetR(m: Int, a: Int) = when {
         m != EXPANDED -> collapsedH / 2f
         a == A_MUSIC -> dp(36).toFloat()
+        a == A_CALL -> dp(32).toFloat()
         else -> dp(30).toFloat()
     }
 
     private fun layerIndex(m: Int, a: Int) = when (m) {
         COMPACT -> a
-        EXPANDED -> 3 + a
+        EXPANDED -> N + a
         else -> -1
     }
 
     private fun applyPaddings() {
         val top = collapsedH + dp(4)
-        for (l in arrayOf(mediaLayer, notifLayer, hotLayer)) l.setPadding(dp(22), top, dp(22), dp(20))
+        for (i in 0 until N) allLayers[N + i].setPadding(dp(22), top, dp(22), dp(20))
     }
 
     private fun snapGeometry() {
@@ -404,9 +539,42 @@ class IslandService : AccessibilityService() {
         setTextColor(Color.LTGRAY)
     }
 
+    private fun boldText(size: Float, color: Int = Color.WHITE) = TextView(this).apply {
+        textSize = size
+        setTextColor(color)
+        setTypeface(typeface, Typeface.BOLD)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
+    private fun grayText(size: Float, lines: Int = 1) = TextView(this).apply {
+        textSize = size
+        setTextColor(Color.LTGRAY)
+        maxLines = lines
+        ellipsize = TextUtils.TruncateAt.END
+    }
+
     private fun roundedImage(radiusDp: Int) = ImageView(this).apply {
         scaleType = ImageView.ScaleType.CENTER_CROP
         roundCorners(dp(radiusDp).toFloat())
+    }
+
+    private fun pill(label: String, color: Int) = TextView(this).apply {
+        text = label
+        textSize = 13f
+        setTextColor(Color.WHITE)
+        setTypeface(typeface, Typeface.BOLD)
+        gravity = Gravity.CENTER
+        setPadding(dp(16), dp(9), dp(16), dp(9))
+        background = GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(22).toFloat()
+        }
+        isClickable = true
+    }
+
+    private fun setPillColor(v: TextView, color: Int) {
+        (v.background as? GradientDrawable)?.setColor(color)
     }
 
     private fun wing(left: View, lw: Int, lh: Int, right: View, rw: Int, rh: Int) = FrameLayout(this).apply {
@@ -431,54 +599,55 @@ class IslandService : AccessibilityService() {
         visibility = View.GONE
     }
 
+    private fun column(vararg v: View) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        for (x in v) addView(x)
+    }
+
     private fun buildView() {
         bg.setColor(Color.BLACK)
         bg.cornerRadius = collapsedH / 2f
         val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
         val match = ViewGroup.LayoutParams.MATCH_PARENT
         val artSize = minOf(dp(22), collapsedH - dp(6)).coerceAtLeast(dp(12))
+        val eqH = minOf(dp(14), collapsedH - dp(8)).coerceAtLeast(dp(8))
 
-        // ---------- compact: music
+        // ================= compact wings (left icon + right info)
         compactArt = roundedImage(6).apply { setBackgroundColor(Color.DKGRAY) }
         eq = EqView(this)
-        val eqH = minOf(dp(14), collapsedH - dp(8)).coerceAtLeast(dp(8))
         val cMusic = wing(compactArt, artSize, artSize, eq, dp(20), eqH)
 
-        // ---------- compact: notifications
         cNotifIcon = roundedImage(6).apply { setBackgroundColor(Color.DKGRAY) }
-        cNotifCount = TextView(this).apply {
-            textSize = 12f
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, Typeface.BOLD)
-        }
+        cNotifCount = boldText(12f)
         val cNotif = wing(cNotifIcon, artSize, artSize, cNotifCount, wrap, wrap)
 
-        // ---------- compact: hotspot
         cHot = HotspotView(this).apply { color = HOT_COLOR }
-        cHotText = TextView(this).apply {
-            textSize = 11f
-            setTextColor(HOT_COLOR)
-            setTypeface(typeface, Typeface.BOLD)
-        }
+        cHotText = boldText(11f, HOT_COLOR)
         val cHotLayer = wing(cHot, artSize, artSize, cHotText, wrap, wrap)
 
-        // ---------- card: music
+        cRing = RingView(this)
+        cTimerText = boldText(11f, TIMER_COLOR)
+        val cTimer = wing(cRing, artSize, artSize, cTimerText, wrap, wrap)
+
+        cBatt = BatteryView(this)
+        cBattText = boldText(11f, Color.rgb(90, 230, 120))
+        val cCharge = wing(cBatt, artSize + dp(6), artSize, cBattText, wrap, wrap)
+
+        cCallIcon = roundedImage(11).apply { setBackgroundColor(CALL_GREEN) }
+        cCallText = boldText(11f, CALL_GREEN)
+        val cCall = wing(cCallIcon, artSize, artSize, cCallText, wrap, wrap)
+
+        // ================= card: music
         mediaArt = roundedImage(12).apply { setBackgroundColor(Color.DKGRAY) }
         mediaTitle = marqueeText(16f, Color.WHITE, true)
         mediaArtist = marqueeText(13f, Color.LTGRAY, false)
-        val textCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(mediaTitle)
-            addView(mediaArtist)
-        }
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             addView(mediaArt, LinearLayout.LayoutParams(dp(56), dp(56)).apply { marginEnd = dp(14) })
-            addView(textCol, LinearLayout.LayoutParams(0, wrap, 1f))
+            addView(column(mediaTitle, mediaArtist), LinearLayout.LayoutParams(0, wrap, 1f))
             setOnClickListener { openMediaApp() }
         }
-
         timeNow = smallText()
         timeTotal = smallText().apply { gravity = Gravity.END }
         seek = SeekView(this).apply {
@@ -498,7 +667,6 @@ class IslandService : AccessibilityService() {
             addView(seek, LinearLayout.LayoutParams(0, dp(24), 1f))
             addView(timeTotal, LinearLayout.LayoutParams(dp(38), wrap))
         }
-
         btnPrev = IconView(this).apply {
             type = IconView.Type.PREV
             setOnClickListener {
@@ -534,64 +702,98 @@ class IslandService : AccessibilityService() {
             addView(controls, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(2) })
         }
 
-        // ---------- card: notifications
+        // ================= card: notifications
         nIcon = roundedImage(10)
-        nTitle = TextView(this).apply {
-            textSize = 15f
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        nText = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.LTGRAY)
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-        }
+        nTitle = boldText(15f)
+        nText = grayText(13f, 2)
         nMore = TextView(this).apply {
             textSize = 11f
             setTextColor(Color.GRAY)
         }
-        val nCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(nTitle)
-            addView(nText)
-            addView(nMore, LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(2) })
-        }
         notifLayer = card(true).apply {
             addView(nIcon, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(14) })
-            addView(nCol, LinearLayout.LayoutParams(0, wrap, 1f))
+            addView(
+                column(nTitle, nText, nMore.also { }),
+                LinearLayout.LayoutParams(0, wrap, 1f)
+            )
             setOnClickListener { openNotification() }
         }
 
-        // ---------- card: hotspot
+        // ================= card: hotspot
         val hIcon = HotspotView(this).apply { color = HOT_COLOR }
-        hTitle = TextView(this).apply {
-            textSize = 16f
-            setTextColor(Color.WHITE)
-            setTypeface(typeface, Typeface.BOLD)
-            text = "Hotspot on"
-        }
-        hSub = TextView(this).apply {
-            textSize = 13f
-            setTextColor(Color.LTGRAY)
-        }
-        val hCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            addView(hTitle)
-            addView(hSub)
-        }
+        hTitle = boldText(16f).apply { text = "Hotspot on" }
+        hSub = grayText(13f)
         hotLayer = card(true).apply {
             addView(hIcon, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(14) })
-            addView(hCol, LinearLayout.LayoutParams(0, wrap, 1f))
+            addView(column(hTitle, hSub), LinearLayout.LayoutParams(0, wrap, 1f))
             setOnClickListener { openTethering() }
         }
 
-        // ---------- page dots
+        // ================= card: timer
+        tRing = RingView(this)
+        tLabel = grayText(13f)
+        tTime = boldText(24f)
+        val tStop = pill("Stop", CALL_GRAY).apply { setOnClickListener { stopTimer() } }
+        val tAdd = pill("+1 min", CALL_GRAY).apply { setOnClickListener { addMinute() } }
+        tButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(tStop)
+            addView(tAdd, LinearLayout.LayoutParams(wrap, wrap).apply { marginStart = dp(8) })
+        }
+        timerLayer = card(true).apply {
+            addView(tRing, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(14) })
+            addView(column(tLabel, tTime), LinearLayout.LayoutParams(0, wrap, 1f))
+            addView(tButtons)
+            setOnClickListener { openTimerApp() }
+        }
+
+        // ================= card: charging
+        chBatt = BatteryView(this)
+        chTitle = boldText(22f)
+        chSub = grayText(13f)
+        chargeLayer = card(true).apply {
+            addView(chBatt, LinearLayout.LayoutParams(dp(64), dp(44)).apply { marginEnd = dp(14) })
+            addView(column(chTitle, chSub), LinearLayout.LayoutParams(0, wrap, 1f))
+        }
+
+        // ================= card: call
+        callIcon = roundedImage(24).apply { setBackgroundColor(Color.DKGRAY) }
+        callName = boldText(17f)
+        callStatus = grayText(13f)
+        callBtn = arrayOf(pill("", CALL_GRAY), pill("", CALL_GRAY))
+        for (i in 0..1) {
+            callBtn[i].setOnClickListener {
+                try {
+                    call?.actions?.getOrNull(i)?.actionIntent?.send()
+                } catch (_: Exception) {
+                }
+                scheduleCollapse()
+            }
+        }
+        val callHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(callIcon, LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(14) })
+            addView(column(callName, callStatus), LinearLayout.LayoutParams(0, wrap, 1f))
+        }
+        val callButtons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(callBtn[0], LinearLayout.LayoutParams(0, dp(44), 1f).apply { marginEnd = dp(10) })
+            addView(callBtn[1], LinearLayout.LayoutParams(0, dp(44), 1f))
+        }
+        callLayer = card(false).apply {
+            addView(callHeader)
+            addView(callButtons, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(14) })
+            setOnClickListener { openCallApp() }
+        }
+
+        // ================= page dots + root
         dots = DotsView(this).apply { alpha = 0f }
 
-        allLayers = arrayOf(cMusic, cNotif, cHotLayer, mediaLayer, notifLayer, hotLayer)
+        allLayers = arrayOf(
+            cMusic, cNotif, cHotLayer, cTimer, cCharge, cCall,
+            mediaLayer, notifLayer, hotLayer, timerLayer, chargeLayer, callLayer
+        )
 
         root = SwipeFrame(this).apply {
             background = bg
@@ -678,14 +880,32 @@ class IslandService : AccessibilityService() {
 
     // ---------------------------------------------------------------- state machine
 
-    private fun presence(a: Int): Boolean = when (a) {
-        A_MUSIC -> (demo and DEMO_MUSIC) != 0 ||
-            (hasMedia && (isPlaying() || SystemClock.elapsedRealtime() - lastPlayingAt < PAUSE_GRACE_MS))
-        A_NOTIF -> (demo and DEMO_NOTIF) != 0 || notifs.isNotEmpty()
-        else -> (demo and DEMO_HOT) != 0 || hotspotOn
+    private fun builtinActive(now: Long) = bTimerEnd > 0 && (now < bTimerEnd || now < bTimerDoneUntil)
+
+    private fun clockTimerActive(): Boolean {
+        val t = clockTimer ?: return false
+        return !t.countDown || t.whenMs > System.currentTimeMillis() - 2000L
     }
 
-    private fun computeActive() = listOf(A_MUSIC, A_NOTIF, A_HOT).filter { presence(it) }
+    private fun presence(a: Int): Boolean {
+        if (!enabled[a]) return false
+        val now = SystemClock.elapsedRealtime()
+        return when (a) {
+            A_MUSIC -> (demo and DEMO_MUSIC) != 0 ||
+                (hasMedia && (isPlaying() || now - lastPlayingAt < PAUSE_GRACE_MS))
+            A_NOTIF -> (demo and DEMO_NOTIF) != 0 || notifs.isNotEmpty()
+            A_HOT -> (demo and DEMO_HOT) != 0 || hotspotOn
+            A_TIMER -> (demo and DEMO_TIMER) != 0 || builtinActive(now) || clockTimerActive()
+            A_CHARGE -> (demo and DEMO_CHARGE) != 0 || (pluggedIn && now < chargeUntil)
+            else -> (demo and DEMO_CALL) != 0 || call != null
+        }
+    }
+
+    private fun computeActive() =
+        listOf(A_MUSIC, A_NOTIF, A_HOT, A_TIMER, A_CHARGE, A_CALL).filter { presence(it) }
+
+    private fun best(): Int =
+        intArrayOf(A_CALL, A_TIMER, A_MUSIC, A_CHARGE, A_HOT, A_NOTIF).firstOrNull { it in active } ?: active[0]
 
     private fun restMode() = if (active.isEmpty()) IDLE else COMPACT
 
@@ -700,8 +920,7 @@ class IslandService : AccessibilityService() {
             return
         }
         if (mode == IDLE) {
-            if (cur !in active) cur = active[0]
-            go(COMPACT, cur, 0)
+            go(COMPACT, best(), 0)
             return
         }
         if (cur !in active) {
@@ -722,9 +941,10 @@ class IslandService : AccessibilityService() {
 
     private fun scheduleCollapse() {
         handler.removeCallbacks(collapseRunnable)
-        if (mode == EXPANDED) {
-            handler.postDelayed(collapseRunnable, if (cur == A_MUSIC) MEDIA_HOLD_MS else OTHER_HOLD_MS)
-        }
+        if (mode != EXPANDED) return
+        // A ringing call stays open until you answer, decline or it stops.
+        if (cur == A_CALL && call?.ringing == true && (demo and DEMO_CALL) == 0) return
+        handler.postDelayed(collapseRunnable, if (cur == A_MUSIC) MEDIA_HOLD_MS else OTHER_HOLD_MS)
     }
 
     private fun updateDots() {
@@ -743,7 +963,7 @@ class IslandService : AccessibilityService() {
     }
 
     private fun finishLayers(t: Int) {
-        for (i in 0..5) {
+        for (i in 0 until L) {
             val l = allLayers[i]
             l.translationX = 0f
             l.scaleX = 1f
@@ -784,15 +1004,15 @@ class IslandService : AccessibilityService() {
         val t = layerIndex(mode, cur)
         val shift = dp(48).toFloat()
 
-        val a0 = FloatArray(6)
-        val a1 = FloatArray(6)
-        val tx0 = FloatArray(6)
-        val tx1 = FloatArray(6)
-        val s0 = FloatArray(6)
-        val s1 = FloatArray(6)
-        val b0 = FloatArray(6)
-        val b1 = FloatArray(6)
-        for (i in 0..5) {
+        val a0 = FloatArray(L)
+        val a1 = FloatArray(L)
+        val tx0 = FloatArray(L)
+        val tx1 = FloatArray(L)
+        val s0 = FloatArray(L)
+        val s1 = FloatArray(L)
+        val b0 = FloatArray(L)
+        val b1 = FloatArray(L)
+        for (i in 0 until L) {
             val l = allLayers[i]
             val visible = l.visibility == View.VISIBLE
             if (i == t) {
@@ -800,13 +1020,19 @@ class IslandService : AccessibilityService() {
                 tx0[i] = if (visible) l.translationX else dir * shift
                 s0[i] = if (visible) l.scaleX else 0.88f
                 b0[i] = if (visible) blurOf[i] else 18f
-                a1[i] = 1f; tx1[i] = 0f; s1[i] = 1f; b1[i] = 0f
+                a1[i] = 1f
+                tx1[i] = 0f
+                s1[i] = 1f
+                b1[i] = 0f
             } else if (visible) {
                 a0[i] = l.alpha
                 tx0[i] = l.translationX
                 s0[i] = l.scaleX
                 b0[i] = blurOf[i]
-                a1[i] = 0f; tx1[i] = -dir * shift; s1[i] = 0.94f; b1[i] = 18f
+                a1[i] = 0f
+                tx1[i] = -dir * shift
+                s1[i] = 0.94f
+                b1[i] = 18f
             }
         }
 
@@ -817,7 +1043,7 @@ class IslandService : AccessibilityService() {
         if (t >= 0) allLayers[t].visibility = View.VISIBLE
         updateEq()
         updateDots()
-        if (mode == EXPANDED) startTick()
+        if (mode != IDLE) startTick()
 
         var cancelled = false
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
@@ -831,7 +1057,7 @@ class IslandService : AccessibilityService() {
                 lp.height = (h0 + (h1 - h0) * ph).toInt().coerceAtLeast(dp(10))
                 lp.x = (x0 + (x1 - x0) * pw).toInt()
                 bg.cornerRadius = (r0 + (r1 - r0) * ph).coerceAtLeast(0f)
-                for (i in 0..5) {
+                for (i in 0 until L) {
                     if (a0[i] == 0f && a1[i] == 0f) continue
                     val k = when {
                         a1[i] > a0[i] -> (f - 0.2f) / 0.55f
@@ -857,7 +1083,8 @@ class IslandService : AccessibilityService() {
                 override fun onAnimationEnd(animation: Animator) {
                     if (cancelled) return
                     finishLayers(layerIndex(mode, cur))
-                    if (mode == COMPACT && cur == A_NOTIF) wiggle()
+                    if (mode == COMPACT && cur == A_NOTIF) wiggle(cNotifIcon)
+                    if (mode == COMPACT && cur == A_CALL) wiggle(cCallIcon)
                 }
             })
             start()
@@ -869,8 +1096,8 @@ class IslandService : AccessibilityService() {
         eq.running = isPlaying()
     }
 
-    private fun wiggle() {
-        ObjectAnimator.ofFloat(cNotifIcon, View.ROTATION, 0f, -20f, 16f, -10f, 6f, 0f).apply {
+    private fun wiggle(v: View) {
+        ObjectAnimator.ofFloat(v, View.ROTATION, 0f, -20f, 16f, -10f, 6f, 0f).apply {
             duration = 600L
             startDelay = 120L
             start()
@@ -888,6 +1115,22 @@ class IslandService : AccessibilityService() {
     private fun startTick() {
         handler.removeCallbacks(tick)
         handler.post(tick)
+    }
+
+    private fun bindAll() {
+        bindNotif()
+        bindHotspot()
+        bindTimer()
+        bindCharge()
+        bindCall()
+    }
+
+    private fun buzz() {
+        try {
+            getSystemService(Vibrator::class.java)
+                ?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 250, 150, 250, 150, 500), -1))
+        } catch (_: Exception) {
+        }
     }
 
     // ---------------------------------------------------------------- notifications
@@ -913,12 +1156,23 @@ class IslandService : AccessibilityService() {
         }
     }
 
+    /** Called when any notification is removed: also clears timer and call entries. */
     fun removeNotification(key: String) {
         handler.post {
+            var changed = false
             if (notifs.removeAll { it.key == key }) {
                 bindNotif()
-                sync(false)
+                changed = true
             }
+            if (clockTimer?.key == key) {
+                clockTimer = null
+                changed = true
+            }
+            if (call?.key == key) {
+                call = null
+                changed = true
+            }
+            if (changed) sync(false)
         }
     }
 
@@ -956,28 +1210,57 @@ class IslandService : AccessibilityService() {
 
     // ---------------------------------------------------------------- hotspot
 
-    private fun detectHotspot(): String? {
-        return try {
-            val all = NetworkInterface.getNetworkInterfaces() ?: return null
-            for (ni in all) {
-                if (!ni.isUp || ni.isLoopback) continue
-                val n = ni.name
-                val v4 = ni.interfaceAddresses.map { it.address }.filterIsInstance<Inet4Address>()
-                if (v4.isEmpty()) continue
-                val tetherName = n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("softap") ||
-                    n.startsWith("rndis") || n.startsWith("bt-pan")
-                // Some phones run the hotspot on a second wifi interface whose address ends in .1
-                val secondWifi = n.startsWith("wlan") && n != "wlan0" &&
-                    v4.any { (it.address.last().toInt() and 0xFF) == 1 }
-                if (tetherName || secondWifi) return n
-            }
-            null
-        } catch (_: Exception) {
-            null
+    private fun registerSoftAp() {
+        try {
+            val wifi = applicationContext.getSystemService(WifiManager::class.java)
+            wifi.registerSoftApCallback(mainExecutor, softCb)
+            softApInfo = "registered"
+        } catch (e: Exception) {
+            softApInfo = "unavailable (${e.javaClass.simpleName})"
         }
     }
 
-    /** Best-effort count of connected devices. Newer Android blocks this, in which case it stays 0. */
+    /** Called after the user grants the location / nearby-devices permission. */
+    fun reconnectHotspot() {
+        handler.post {
+            try {
+                applicationContext.getSystemService(WifiManager::class.java).unregisterSoftApCallback(softCb)
+            } catch (_: Exception) {
+            }
+            softApState = null
+            registerSoftAp()
+            evaluateHotspot()
+        }
+    }
+
+    private fun reflectApEnabled(): Boolean? = try {
+        val wifi = applicationContext.getSystemService(WifiManager::class.java)
+        WifiManager::class.java.getMethod("isWifiApEnabled").invoke(wifi) as? Boolean
+    } catch (_: Throwable) {
+        null
+    }
+
+    private fun listInterfaces(): List<Pair<String, String>> {
+        val out = ArrayList<Pair<String, String>>()
+        try {
+            val all = NetworkInterface.getNetworkInterfaces() ?: return out
+            for (ni in all) {
+                if (!ni.isUp || ni.isLoopback) continue
+                val v4 = ni.interfaceAddresses.map { it.address }.filterIsInstance<Inet4Address>()
+                if (v4.isEmpty()) continue
+                out.add(ni.name to (v4[0].hostAddress ?: ""))
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    private fun interfaceGuess(ifaces: List<Pair<String, String>>): String? {
+        val re = Regex("^(ap|softap|swlan)\\d*$")
+        return ifaces.firstOrNull { re.matches(it.first) }?.first
+    }
+
+    /** Best-effort count of connected devices when the system callback isn't available. */
     private fun countClients(iface: String): Int {
         return try {
             File("/proc/net/arp").readLines().drop(1).count { line ->
@@ -989,11 +1272,55 @@ class IslandService : AccessibilityService() {
         }
     }
 
+    /**
+     * 1) the system's SoftAp callback (exact, needs permission on some phones)
+     * 2) WifiManager.isWifiApEnabled via reflection
+     * 3) a strict look at network interfaces
+     */
+    private fun evaluateHotspot() {
+        handler.post {
+            val ifaces = listInterfaces()
+            hotspotIfaces = if (ifaces.isEmpty()) "none" else ifaces.joinToString { "${it.first} ${it.second}" }
+            val soft = softApState
+            val on: Boolean
+            val method: String
+            var iface: String? = null
+            if (soft != null) {
+                on = soft == WIFI_AP_STATE_ENABLED
+                method = "system callback"
+            } else {
+                val refl = reflectApEnabled()
+                if (refl != null) {
+                    on = refl
+                    method = "wifi manager"
+                } else {
+                    iface = interfaceGuess(ifaces)
+                    on = iface != null
+                    method = "network interfaces"
+                }
+            }
+            hotspotClients = when {
+                soft != null -> softApClients
+                on && iface != null -> countClients(iface)
+                else -> 0
+            }
+            hotspotStatus = "${if (on) "ON" else "off"} (via $method)"
+            if (on != hotspotOn) {
+                hotspotOn = on
+                if (on) hotspotSince = SystemClock.elapsedRealtime()
+                bindHotspot()
+                sync(false)
+                if (on) popUp(A_HOT)
+            } else {
+                bindHotspot()
+            }
+        }
+    }
+
     private fun bindHotspot() {
         if (!::root.isInitialized) return
-        val since = if (hotspotOn) hotspotSince else hotspotSince
-        val elapsed = (SystemClock.elapsedRealtime() - since).coerceAtLeast(0L)
-        val time = fmt(elapsed)
+        val elapsed = (SystemClock.elapsedRealtime() - hotspotSince).coerceAtLeast(0L)
+        val time = fmtLong(elapsed)
         hSub.text = if (hotspotClients > 0) {
             "$hotspotClients device${if (hotspotClients > 1) "s" else ""} \u00B7 $time"
         } else {
@@ -1011,11 +1338,318 @@ class IslandService : AccessibilityService() {
         go(restMode(), cur, 0)
     }
 
+    // ---------------------------------------------------------------- timers
+
+    /** Starts the built-in timer (also used by the quick-start buttons in the app). */
+    fun startTimer(seconds: Int) {
+        handler.post {
+            val now = SystemClock.elapsedRealtime()
+            bTimerEnd = now + seconds * 1000L
+            bTimerTotal = seconds * 1000L
+            bTimerDoneUntil = 0L
+            handler.removeCallbacks(timerFinish)
+            handler.postDelayed(timerFinish, seconds * 1000L)
+            bindTimer()
+            popUp(A_TIMER)
+        }
+    }
+
+    private fun stopTimer() {
+        bTimerEnd = 0L
+        bTimerDoneUntil = 0L
+        handler.removeCallbacks(timerFinish)
+        bindTimer()
+        sync(false)
+    }
+
+    private fun addMinute() {
+        val now = SystemClock.elapsedRealtime()
+        if (bTimerEnd > now) {
+            bTimerEnd += 60_000L
+            bTimerTotal += 60_000L
+        } else {
+            bTimerEnd = now + 60_000L
+            bTimerTotal = 60_000L
+            bTimerDoneUntil = 0L
+        }
+        handler.removeCallbacks(timerFinish)
+        handler.postDelayed(timerFinish, bTimerEnd - now)
+        bindTimer()
+        scheduleCollapse()
+    }
+
+    fun postClockTimer(
+        key: String,
+        label: CharSequence?,
+        whenMs: Long,
+        countDown: Boolean,
+        intent: PendingIntent?
+    ) {
+        handler.post {
+            val prev = clockTimer
+            val remaining = if (countDown) (whenMs - System.currentTimeMillis()).coerceAtLeast(1000L) else 0L
+            val isNew = prev == null || prev.key != key
+            val total = if (isNew) remaining else maxOf(prev!!.total, remaining)
+            val name = label?.toString()?.takeIf { it.isNotBlank() } ?: if (countDown) "Timer" else "Stopwatch"
+            clockTimer = ClockTimer(key, name, whenMs, countDown, total, intent)
+            bindTimer()
+            if (isNew) popUp(A_TIMER) else sync(false)
+        }
+    }
+
+    private fun openTimerApp() {
+        try {
+            clockTimer?.intent?.send()
+        } catch (_: Exception) {
+        }
+        popup = false
+        go(restMode(), cur, 0)
+    }
+
+    private fun bindTimer() {
+        if (!::root.isInitialized) return
+        val now = SystemClock.elapsedRealtime()
+        val label: String
+        val time: String
+        val progress: Float
+        var color = TIMER_COLOR
+        var controls = false
+        if (builtinActive(now)) {
+            val rem = bTimerEnd - now
+            controls = true
+            if (rem > 0) {
+                label = "Timer"
+                time = fmtLong(rem + 999L)
+                progress = if (bTimerTotal > 0) rem.toFloat() / bTimerTotal else 0f
+            } else {
+                label = "Time's up"
+                time = "0:00"
+                progress = 1f
+                color = TIMER_DONE_COLOR
+            }
+        } else if (clockTimerActive()) {
+            val t = clockTimer!!
+            val wall = System.currentTimeMillis()
+            if (t.countDown) {
+                val rem = (t.whenMs - wall).coerceAtLeast(0L)
+                label = t.label
+                time = fmtLong(rem + 999L)
+                progress = if (t.total > 0) rem.toFloat() / t.total else 0f
+            } else {
+                val el = (wall - t.whenMs).coerceAtLeast(0L)
+                label = t.label
+                time = fmtLong(el)
+                progress = (el % 60_000L) / 60_000f
+            }
+        } else if ((demo and DEMO_TIMER) != 0) {
+            label = "Timer"
+            time = "3:42"
+            progress = 0.6f
+        } else {
+            return
+        }
+        tLabel.text = label
+        tTime.text = time
+        cTimerText.text = time
+        tRing.progress = progress
+        cRing.progress = progress
+        tRing.color = color
+        cRing.color = color
+        cTimerText.setTextColor(color)
+        tButtons.visibility = if (controls) View.VISIBLE else View.GONE
+    }
+
+    // ---------------------------------------------------------------- charging
+
+    private fun onBattery(i: Intent) {
+        val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = i.getIntExtra(BatteryManager.EXTRA_SCALE, 100)
+        val pct = if (level >= 0 && scale > 0) level * 100 / scale else -1
+        val plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
+        val full = i.getIntExtra(BatteryManager.EXTRA_STATUS, -1) == BatteryManager.BATTERY_STATUS_FULL
+        val wasPlugged = pluggedIn
+        val wasFull = battFull
+        battPct = pct
+        pluggedIn = plugged
+        battFull = full
+        val first = !battInit
+        battInit = true
+        if (!::root.isInitialized) return
+        bindCharge()
+        val now = SystemClock.elapsedRealtime()
+        if (first) return // already plugged in when the service started: don't announce
+        if (plugged && !wasPlugged) {
+            chargeUntil = now + CHARGE_SHOW_MS
+            handler.postDelayed(recheck, CHARGE_SHOW_MS + 300L)
+            popUp(A_CHARGE)
+        } else if (!plugged && wasPlugged) {
+            chargeUntil = 0L
+            sync(false)
+        } else if (plugged && full && !wasFull) {
+            chargeUntil = now + CHARGE_SHOW_MS
+            handler.postDelayed(recheck, CHARGE_SHOW_MS + 300L)
+            popUp(A_CHARGE)
+        }
+    }
+
+    private fun chargingWatts(): Float {
+        return try {
+            val bm = getSystemService(BatteryManager::class.java)
+            val raw = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+            if (raw == Int.MIN_VALUE || raw == 0) return 0f
+            val amps = if (abs(raw) < 20_000) abs(raw) / 1000f else abs(raw) / 1_000_000f
+            val volts = (registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                ?.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) ?: 0) / 1000f
+            amps * volts
+        } catch (_: Exception) {
+            0f
+        }
+    }
+
+    private fun bindCharge() {
+        if (!::root.isInitialized) return
+        val demoOnly = (demo and DEMO_CHARGE) != 0 && !pluggedIn
+        val pct = if (demoOnly) 78 else battPct.coerceAtLeast(0)
+        val plugged = pluggedIn || demoOnly
+        cBatt.level = pct
+        chBatt.level = pct
+        cBatt.charging = plugged
+        chBatt.charging = plugged
+        val pctText = "$pct%"
+        cBattText.text = pctText
+        chTitle.text = pctText
+
+        val parts = ArrayList<String>()
+        if (demoOnly) {
+            parts.add("Fast charging")
+            parts.add("24 min to full")
+        } else {
+            val watts = if (pluggedIn && !battFull) chargingWatts() else 0f
+            parts.add(
+                when {
+                    battFull || pct >= 100 -> "Fully charged"
+                    watts >= 15f -> "Fast charging"
+                    pluggedIn -> "Charging"
+                    else -> "On battery"
+                }
+            )
+            if (watts in 1f..150f) parts.add("~${watts.toInt()} W")
+            if (pluggedIn && !battFull) {
+                val ms = try {
+                    getSystemService(BatteryManager::class.java).computeChargeTimeRemaining()
+                } catch (_: Exception) {
+                    -1L
+                }
+                if (ms > 0) {
+                    val min = (ms / 60_000L).toInt()
+                    parts.add(if (min >= 60) "${min / 60} h ${min % 60} min to full" else "$min min to full")
+                }
+            }
+        }
+        chSub.text = parts.joinToString(" \u00B7 ")
+    }
+
+    // ---------------------------------------------------------------- calls
+
+    fun postCall(
+        key: String,
+        name: CharSequence?,
+        icon: Drawable?,
+        ringing: Boolean,
+        whenMs: Long,
+        actions: List<Notification.Action>,
+        intent: PendingIntent?
+    ) {
+        handler.post {
+            val prev = call
+            call = CallEntry(key, name, icon, ringing, whenMs, actions, intent)
+            bindCall()
+            if (prev == null || prev.key != key || (ringing && !prev.ringing)) {
+                popUp(A_CALL)
+            } else {
+                sync(false)
+                scheduleCollapse() // e.g. ringing -> answered: let the card fold away
+            }
+        }
+    }
+
+    private fun actionColor(title: CharSequence?): Int {
+        val t = title?.toString()?.lowercase() ?: ""
+        return when {
+            listOf("answer", "accept", "pick").any { t.contains(it) } -> CALL_GREEN
+            listOf("decline", "reject", "hang", "end call", "dismiss", "ignore").any { t.contains(it) } -> CALL_RED
+            else -> CALL_GRAY
+        }
+    }
+
+    private fun bindCall() {
+        if (!::root.isInitialized) return
+        val c = call
+        if (c != null) {
+            callName.text = c.name ?: "Unknown caller"
+            callIcon.setImageDrawable(c.icon)
+            cCallIcon.setImageDrawable(c.icon?.constantState?.newDrawable(resources)?.mutate() ?: c.icon)
+            for (i in 0..1) {
+                val a = c.actions.getOrNull(i)
+                if (a != null) {
+                    callBtn[i].text = a.title
+                    setPillColor(callBtn[i], actionColor(a.title))
+                    callBtn[i].visibility = View.VISIBLE
+                } else {
+                    callBtn[i].visibility = View.GONE
+                }
+            }
+        } else if ((demo and DEMO_CALL) != 0) {
+            callName.text = "Alex Morgan"
+            callIcon.setImageDrawable(null)
+            cCallIcon.setImageDrawable(null)
+            callBtn[0].text = "Decline"
+            setPillColor(callBtn[0], CALL_RED)
+            callBtn[1].text = "Answer"
+            setPillColor(callBtn[1], CALL_GREEN)
+            callBtn[0].visibility = View.VISIBLE
+            callBtn[1].visibility = View.VISIBLE
+        }
+        bindCallTime()
+    }
+
+    private fun bindCallTime() {
+        if (!::root.isInitialized) return
+        val c = call
+        if (c != null) {
+            if (c.ringing) {
+                callStatus.text = "Incoming call"
+                cCallText.text = "Call"
+            } else {
+                val t = fmtLong((System.currentTimeMillis() - c.whenMs).coerceAtLeast(0L))
+                callStatus.text = "Ongoing call \u00B7 $t"
+                cCallText.text = t
+            }
+        } else if ((demo and DEMO_CALL) != 0) {
+            callStatus.text = "Incoming call"
+            cCallText.text = "Call"
+        }
+    }
+
+    private fun openCallApp() {
+        try {
+            call?.intent?.send()
+        } catch (_: Exception) {
+        }
+        popup = false
+        go(restMode(), cur, 0)
+    }
+
     // ---------------------------------------------------------------- demos
 
     fun demoMedia() = demoShow(DEMO_MUSIC, A_MUSIC)
     fun demoHotspot() = demoShow(DEMO_HOT, A_HOT)
-    fun demoAll() = demoShow(DEMO_MUSIC or DEMO_NOTIF or DEMO_HOT, A_MUSIC)
+    fun demoTimer() = demoShow(DEMO_TIMER, A_TIMER)
+    fun demoCharge() = demoShow(DEMO_CHARGE, A_CHARGE)
+    fun demoCall() = demoShow(DEMO_CALL, A_CALL)
+    fun demoAll() = demoShow(
+        DEMO_MUSIC or DEMO_NOTIF or DEMO_HOT or DEMO_TIMER or DEMO_CHARGE or DEMO_CALL, A_MUSIC
+    )
 
     private fun demoShow(bits: Int, first: Int) {
         handler.post {
@@ -1029,11 +1663,8 @@ class IslandService : AccessibilityService() {
                 seekRow.visibility = View.VISIBLE
                 btnPlay.type = IconView.Type.PAUSE
             }
-            if ((bits and DEMO_HOT) != 0 && !hotspotOn) {
-                hotspotSince = SystemClock.elapsedRealtime() - 754_000L
-                bindHotspot()
-            }
-            bindNotif()
+            if ((bits and DEMO_HOT) != 0 && !hotspotOn) hotspotSince = SystemClock.elapsedRealtime() - 754_000L
+            bindAll()
             popUp(first)
             handler.removeCallbacks(demoEnd)
             handler.postDelayed(demoEnd, 25_000L)
@@ -1111,7 +1742,6 @@ class IslandService : AccessibilityService() {
             pop(btnPlay)
         }
         updateEq()
-        if (mode == EXPANDED && cur == A_MUSIC) startTick()
     }
 
     private fun togglePlay() {
@@ -1153,6 +1783,14 @@ class IslandService : AccessibilityService() {
     private fun fmt(ms: Long): String {
         val s = ms / 1000
         return "%d:%02d".format(s / 60, s % 60)
+    }
+
+    private fun fmtLong(ms: Long): String {
+        val s = (ms / 1000).coerceAtLeast(0L)
+        val h = s / 3600
+        val m = (s % 3600) / 60
+        val sec = s % 60
+        return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
     }
 
     // ---------------------------------------------------------------- album art
