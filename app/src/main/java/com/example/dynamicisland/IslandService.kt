@@ -7,6 +7,8 @@ import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.PendingIntent
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothDevice
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -62,15 +64,17 @@ class IslandService : AccessibilityService() {
     companion object {
         @Volatile var instance: IslandService? = null
 
-        // Shown on the app's status screen so hotspot detection can be diagnosed.
+        // Shown on the app's status screen so hotspot & bluetooth detection can be diagnosed.
         @Volatile var hotspotStatus = "unknown"
         @Volatile var hotspotIfaces = ""
         @Volatile var softApInfo = "not tried"
+        @Volatile var btStatus = "none"
 
         // Island modes
         private const val IDLE = 0      // plain pill hugging the camera
         private const val COMPACT = 1   // one activity shown as a small pill
         private const val EXPANDED = 2  // one activity shown as a full card
+        private const val DOCK = 3      // quick-launch app dock (triggered by long-pressing IDLE pill)
 
         // Activities, in swipe order. The numbers are also used by the settings screen.
         private const val A_MUSIC = 0
@@ -79,8 +83,9 @@ class IslandService : AccessibilityService() {
         private const val A_TIMER = 3
         private const val A_CHARGE = 4
         private const val A_CALL = 5
-        private const val N = 6
-        private const val L = 12 // layers: N compact + N cards
+        private const val A_BT = 6
+        private const val N = 7
+        private const val L = 15 // layers: N compact + N cards + 1 dock layer
 
         private const val DEMO_MUSIC = 1
         private const val DEMO_NOTIF = 2
@@ -88,14 +93,19 @@ class IslandService : AccessibilityService() {
         private const val DEMO_TIMER = 8
         private const val DEMO_CHARGE = 16
         private const val DEMO_CALL = 32
+        private const val DEMO_BT = 64
 
         private const val MEDIA_HOLD_MS = 6000L
         private const val OTHER_HOLD_MS = 5000L
+        private const val DOCK_HOLD_MS = 6000L
         private const val NOTIF_LIFETIME_MS = 40_000L
         private const val PAUSE_GRACE_MS = 60_000L
         private const val CHARGE_SHOW_MS = 45_000L
+        private const val BT_SHOW_MS = 12_000L
         private const val WIFI_AP_STATE_ENABLED = 13
         private const val ACTION_WIFI_AP_STATE_CHANGED = "android.net.wifi.WIFI_AP_STATE_CHANGED"
+        private const val ACTION_BT_BATTERY_CHANGED = "android.bluetooth.device.action.BATTERY_LEVEL_CHANGED"
+        private const val EXTRA_BT_BATTERY_LEVEL = "android.bluetooth.device.extra.BATTERY_LEVEL"
 
         private val HOT_COLOR = Color.rgb(90, 230, 150)
         private val TIMER_COLOR = Color.rgb(255, 170, 60)
@@ -103,6 +113,8 @@ class IslandService : AccessibilityService() {
         private val CALL_GREEN = Color.rgb(46, 158, 91)
         private val CALL_RED = Color.rgb(214, 69, 69)
         private val CALL_GRAY = Color.rgb(58, 58, 58)
+        private val BT_BLUE = Color.rgb(75, 165, 255)
+        private val ACTION_PILL_BG = Color.rgb(42, 42, 52)
     }
 
     private class NotifEntry(
@@ -111,6 +123,7 @@ class IslandService : AccessibilityService() {
         val text: CharSequence?,
         val icon: Drawable?,
         val intent: PendingIntent?,
+        val actions: List<Notification.Action>,
         val time: Long
     )
 
@@ -152,6 +165,8 @@ class IslandService : AccessibilityService() {
     private lateinit var cBattText: TextView
     private lateinit var cCallIcon: ImageView
     private lateinit var cCallText: TextView
+    private lateinit var cBtIcon: BluetoothView
+    private lateinit var cBtText: TextView
 
     // music card
     private lateinit var mediaLayer: LinearLayout
@@ -172,6 +187,8 @@ class IslandService : AccessibilityService() {
     private lateinit var nTitle: TextView
     private lateinit var nText: TextView
     private lateinit var nMore: TextView
+    private lateinit var nActionRow: LinearLayout
+    private lateinit var nActionBtn: Array<TextView>
 
     // hotspot card
     private lateinit var hotLayer: LinearLayout
@@ -197,6 +214,20 @@ class IslandService : AccessibilityService() {
     private lateinit var callName: TextView
     private lateinit var callStatus: TextView
     private lateinit var callBtn: Array<TextView>
+
+    // bluetooth card
+    private lateinit var btLayer: LinearLayout
+    private lateinit var btIcon: BluetoothView
+    private lateinit var btName: TextView
+    private lateinit var btSub: TextView
+    private lateinit var btBatt: BatteryView
+
+    // quick-launch dock card
+    private lateinit var dockLayer: LinearLayout
+    private lateinit var dockSlots: Array<LinearLayout>
+    private lateinit var dockIcons: Array<ImageView>
+    private lateinit var dockLabels: Array<TextView>
+    private val dockPackages = Array<String?>(4) { null }
 
     private val bg = GradientDrawable()
     private val handler = Handler(Looper.getMainLooper())
@@ -248,6 +279,12 @@ class IslandService : AccessibilityService() {
     // calls
     private var call: CallEntry? = null
 
+    // bluetooth
+    private var btDeviceName: String? = null
+    private var btDeviceAddr: String? = null
+    private var btBatteryPct: Int = -1
+    private var btUntil: Long = 0L
+
     // geometry
     private var screenW = 0
     private var cutoutFound = false
@@ -280,6 +317,7 @@ class IslandService : AccessibilityService() {
             if (presence(A_TIMER)) bindTimer()
             if (presence(A_CALL)) bindCallTime()
             if (presence(A_CHARGE)) bindCharge()
+            if (presence(A_BT)) bindBluetooth()
             handler.postDelayed(this, if (mode == EXPANDED && cur == A_MUSIC) 300L else 500L)
         }
     }
@@ -339,6 +377,12 @@ class IslandService : AccessibilityService() {
         }
     }
 
+    private val bluetoothReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent != null) onBluetoothBroadcast(intent)
+        }
+    }
+
     // ---------------------------------------------------------------- lifecycle
 
     override fun onServiceConnected() {
@@ -355,6 +399,7 @@ class IslandService : AccessibilityService() {
         setBase(rect)
         computeCollapsed()
         buildView()
+        bindDockApps()
 
         lp = WindowManager.LayoutParams(
             targetW(IDLE), targetH(IDLE, cur),
@@ -389,10 +434,19 @@ class IslandService : AccessibilityService() {
 
         attachController(IslandNotificationListener.controller)
         registerSoftAp()
+        val apFilter = IntentFilter(ACTION_WIFI_AP_STATE_CHANGED)
+        val btFilter = IntentFilter().apply {
+            addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
+            addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
+            addAction(BluetoothAdapter.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(ACTION_BT_BATTERY_CHANGED)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(apStateReceiver, IntentFilter(ACTION_WIFI_AP_STATE_CHANGED), RECEIVER_EXPORTED)
+            registerReceiver(apStateReceiver, apFilter, RECEIVER_EXPORTED)
+            registerReceiver(bluetoothReceiver, btFilter, RECEIVER_EXPORTED)
         } else {
-            registerReceiver(apStateReceiver, IntentFilter(ACTION_WIFI_AP_STATE_CHANGED))
+            registerReceiver(apStateReceiver, apFilter)
+            registerReceiver(bluetoothReceiver, btFilter)
         }
         handler.post(hotspotPoll)
         registerReceiver(batteryReceiver, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let { onBattery(it) }
@@ -424,6 +478,10 @@ class IslandService : AccessibilityService() {
             unregisterReceiver(apStateReceiver)
         } catch (_: Exception) {
         }
+        try {
+            unregisterReceiver(bluetoothReceiver)
+        } catch (_: Exception) {
+        }
         unregisterSoftAp()
         if (::root.isInitialized && root.isAttachedToWindow) wm.removeView(root)
         return super.onUnbind(intent)
@@ -433,10 +491,11 @@ class IslandService : AccessibilityService() {
         for (i in 0 until N) enabled[i] = prefs.getBoolean("show_$i", true)
     }
 
-    /** Called by the settings screen when a "show this card" switch changes. */
+    /** Called by the settings screen when a "show this card" switch or dock slot changes. */
     fun reloadSettings() {
         handler.post {
             loadSettings()
+            if (::root.isInitialized) bindDockApps()
             sync(false)
         }
     }
@@ -474,22 +533,29 @@ class IslandService : AccessibilityService() {
     private fun targetW(m: Int) = when (m) {
         IDLE -> collapsedW
         COMPACT -> collapsedW + dp(88)
+        DOCK -> minOf(screenW - dp(32), dp(320))
         else -> expandedW
     }
 
-    private fun targetH(m: Int, a: Int) = if (m != EXPANDED) collapsedH else collapsedH + when (a) {
-        A_MUSIC -> dp(184)
-        A_NOTIF -> dp(100)
-        A_HOT -> dp(92)
-        A_TIMER -> dp(100)
-        A_CHARGE -> dp(96)
-        else -> dp(150)
+    private fun targetH(m: Int, a: Int) = when (m) {
+        IDLE, COMPACT -> collapsedH
+        DOCK -> collapsedH + dp(94)
+        else -> collapsedH + when (a) {
+            A_MUSIC -> dp(184)
+            A_NOTIF -> if (hasNotifActions()) dp(138) else dp(100)
+            A_HOT -> dp(92)
+            A_TIMER -> dp(100)
+            A_CHARGE -> dp(96)
+            A_BT -> dp(96)
+            else -> dp(150)
+        }
     }
 
-    private fun targetX(m: Int) = if (m == EXPANDED) 0 else cutoutX
+    private fun targetX(m: Int) = if (m == EXPANDED || m == DOCK) 0 else cutoutX
 
     private fun targetR(m: Int, a: Int) = when {
-        m != EXPANDED -> collapsedH / 2f
+        m == IDLE || m == COMPACT -> collapsedH / 2f
+        m == DOCK -> dp(32).toFloat()
         a == A_MUSIC -> dp(36).toFloat()
         a == A_CALL -> dp(32).toFloat()
         else -> dp(30).toFloat()
@@ -498,12 +564,14 @@ class IslandService : AccessibilityService() {
     private fun layerIndex(m: Int, a: Int) = when (m) {
         COMPACT -> a
         EXPANDED -> N + a
+        DOCK -> 2 * N
         else -> -1
     }
 
     private fun applyPaddings() {
         val top = collapsedH + dp(4)
         for (i in 0 until N) allLayers[N + i].setPadding(dp(22), top, dp(22), dp(20))
+        allLayers[2 * N].setPadding(dp(18), collapsedH + dp(2), dp(18), dp(14))
     }
 
     private fun snapGeometry() {
@@ -570,14 +638,16 @@ class IslandService : AccessibilityService() {
 
     private fun pill(label: String, color: Int) = TextView(this).apply {
         text = label
-        textSize = 13f
+        textSize = 12.5f
         setTextColor(Color.WHITE)
         setTypeface(typeface, Typeface.BOLD)
         gravity = Gravity.CENTER
-        setPadding(dp(16), dp(9), dp(16), dp(9))
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+        setPadding(dp(14), dp(8), dp(14), dp(8))
         background = GradientDrawable().apply {
             setColor(color)
-            cornerRadius = dp(22).toFloat()
+            cornerRadius = dp(20).toFloat()
         }
         isClickable = true
     }
@@ -646,6 +716,10 @@ class IslandService : AccessibilityService() {
         cCallText = boldText(11f, CALL_GREEN)
         val cCall = wing(cCallIcon, artSize, artSize, cCallText, wrap, wrap)
 
+        cBtIcon = BluetoothView(this).apply { color = BT_BLUE }
+        cBtText = boldText(11f, BT_BLUE)
+        val cBt = wing(cBtIcon, artSize, artSize, cBtText, wrap, wrap)
+
         // ================= card: music
         mediaArt = roundedImage(12).apply { setBackgroundColor(Color.DKGRAY) }
         mediaTitle = marqueeText(16f, Color.WHITE, true)
@@ -711,7 +785,7 @@ class IslandService : AccessibilityService() {
             addView(controls, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(2) })
         }
 
-        // ================= card: notifications
+        // ================= card: notifications (with quick action buttons)
         nIcon = roundedImage(10)
         nTitle = boldText(15f)
         nText = grayText(13f, 2)
@@ -719,12 +793,33 @@ class IslandService : AccessibilityService() {
             textSize = 11f
             setTextColor(Color.GRAY)
         }
-        notifLayer = card(true).apply {
+        nActionBtn = arrayOf(pill("", ACTION_PILL_BG), pill("", ACTION_PILL_BG))
+        for (i in 0..1) {
+            nActionBtn[i].setOnClickListener {
+                try {
+                    notifs.firstOrNull()?.actions?.getOrNull(i)?.actionIntent?.send()
+                } catch (_: Exception) {
+                }
+                popup = false
+                go(restMode(), cur, 0)
+            }
+        }
+        nActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            visibility = View.GONE
+            addView(nActionBtn[0], LinearLayout.LayoutParams(0, dp(34), 1f).apply { marginEnd = dp(8) })
+            addView(nActionBtn[1], LinearLayout.LayoutParams(0, dp(34), 1f))
+        }
+        val notifTopRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             addView(nIcon, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(14) })
-            addView(
-                column(nTitle, nText, nMore),
-                LinearLayout.LayoutParams(0, wrap, 1f)
-            )
+            addView(column(nTitle, nText, nMore), LinearLayout.LayoutParams(0, wrap, 1f))
+            setOnClickListener { openNotification() }
+        }
+        notifLayer = card(false).apply {
+            addView(notifTopRow)
+            addView(nActionRow, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
             setOnClickListener { openNotification() }
         }
 
@@ -796,12 +891,58 @@ class IslandService : AccessibilityService() {
             setOnClickListener { openCallApp() }
         }
 
+        // ================= card: bluetooth device
+        btIcon = BluetoothView(this).apply {
+            color = BT_BLUE
+            badge = true
+        }
+        btName = boldText(16f)
+        btSub = grayText(13f)
+        btBatt = BatteryView(this)
+        btLayer = card(true).apply {
+            addView(btIcon, LinearLayout.LayoutParams(dp(46), dp(46)).apply { marginEnd = dp(14) })
+            addView(column(btName, btSub), LinearLayout.LayoutParams(0, wrap, 1f))
+            addView(btBatt, LinearLayout.LayoutParams(dp(44), dp(28)).apply { marginStart = dp(10) })
+            setOnClickListener { openBluetoothSettings() }
+        }
+
+        // ================= quick-launch app dock (triggered on IDLE long-press)
+        dockIcons = Array(4) {
+            roundedImage(12).apply { setBackgroundColor(Color.rgb(34, 34, 44)) }
+        }
+        dockLabels = Array(4) {
+            TextView(this).apply {
+                textSize = 10.5f
+                setTextColor(Color.LTGRAY)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+        }
+        dockSlots = Array(4) { idx ->
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                addView(dockIcons[idx], LinearLayout.LayoutParams(dp(42), dp(42)))
+                addView(dockLabels[idx], LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(4) })
+                setOnClickListener { launchDockApp(idx) }
+            }
+        }
+        dockLayer = card(true).apply {
+            gravity = Gravity.CENTER
+            for (i in 0 until 4) {
+                addView(dockSlots[i], LinearLayout.LayoutParams(0, wrap, 1f))
+            }
+        }
+
         // ================= page dots + root
         dots = DotsView(this).apply { alpha = 0f }
 
         allLayers = arrayOf(
-            cMusic, cNotif, cHotLayer, cTimer, cCharge, cCall,
-            mediaLayer, notifLayer, hotLayer, timerLayer, chargeLayer, callLayer
+            cMusic, cNotif, cHotLayer, cTimer, cCharge, cCall, cBt,
+            mediaLayer, notifLayer, hotLayer, timerLayer, chargeLayer, callLayer, btLayer,
+            dockLayer
         )
 
         root = SwipeFrame(this).apply {
@@ -817,6 +958,7 @@ class IslandService : AccessibilityService() {
             onRelease = { dx, vx -> finishDrag(dx, vx) }
             onVertical = { up -> onVertical(up) }
             onPress = { down -> pressFeedback(down) }
+            onLongPress = { onIslandLongPress() }
         }
         applyPaddings()
     }
@@ -824,7 +966,7 @@ class IslandService : AccessibilityService() {
     // ---------------------------------------------------------------- gestures
 
     private fun pressFeedback(down: Boolean) {
-        val s = if (down && mode != IDLE) 0.97f else 1f
+        val s = if (down) 0.96f else 1f
         root.animate().cancel()
         root.animate().scaleX(s).scaleY(s)
             .setDuration(if (down) 120L else 260L)
@@ -841,18 +983,29 @@ class IslandService : AccessibilityService() {
         popup = false
         when (mode) {
             COMPACT -> go(EXPANDED, cur, 0)
-            EXPANDED -> go(restMode(), cur, 0)
+            EXPANDED, DOCK -> go(restMode(), cur, 0)
+        }
+    }
+
+    private fun onIslandLongPress() {
+        if (mode == IDLE) {
+            bindDockApps()
+            popup = false
+            go(DOCK, cur, 0)
+        } else if (mode == COMPACT) {
+            popup = false
+            go(EXPANDED, cur, 0)
         }
     }
 
     private fun onVertical(up: Boolean) {
         popup = false
         if (!up && mode == COMPACT) go(EXPANDED, cur, 0)
-        else if (up && mode == EXPANDED) go(restMode(), cur, 0)
+        else if (up && (mode == EXPANDED || mode == DOCK)) go(restMode(), cur, 0)
     }
 
     private fun dragBy(dx: Float) {
-        if (mode == IDLE || animator?.isRunning == true) return
+        if (mode == IDLE || mode == DOCK || animator?.isRunning == true) return
         val l = layerFor(mode, cur) ?: return
         handler.removeCallbacks(collapseRunnable)
         if (active.size > 1) {
@@ -867,7 +1020,7 @@ class IslandService : AccessibilityService() {
         val l = layerFor(mode, cur)
         val flick = abs(vx) > dp(450)
         val far = abs(dx) > dp(56)
-        if (mode != IDLE && active.size > 1 && (far || (flick && abs(dx) > dp(12)))) {
+        if (mode != IDLE && mode != DOCK && active.size > 1 && (far || (flick && abs(dx) > dp(12)))) {
             val d = if (flick) vx else dx
             val dir = if (d < 0) 1 else -1 // swipe left -> next card
             val next = active.indexOf(cur) + dir
@@ -885,6 +1038,58 @@ class IslandService : AccessibilityService() {
                 .start()
         }
         scheduleCollapse()
+    }
+
+    // ---------------------------------------------------------------- quick-launch dock
+
+    private fun defaultDockApps(): List<String> {
+        val pm = packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = pm.queryIntentActivities(intent, 0)
+            .map { it.activityInfo.packageName }
+            .distinct()
+            .filter { it != packageName }
+        return resolved.take(4)
+    }
+
+    private fun bindDockApps() {
+        if (!::root.isInitialized) return
+        val defaults = defaultDockApps()
+        val pm = packageManager
+        for (i in 0 until 4) {
+            val saved = prefs.getString("dock_$i", null)
+            val pkg = if (!saved.isNullOrBlank()) saved else defaults.getOrNull(i)
+            dockPackages[i] = pkg
+            if (pkg != null) {
+                try {
+                    val info = pm.getApplicationInfo(pkg, 0)
+                    dockIcons[i].setImageDrawable(pm.getApplicationIcon(info))
+                    dockLabels[i].text = pm.getApplicationLabel(info)
+                    dockSlots[i].visibility = View.VISIBLE
+                } catch (_: Exception) {
+                    dockIcons[i].setImageDrawable(null)
+                    dockLabels[i].text = "App"
+                    dockSlots[i].visibility = View.VISIBLE
+                }
+            } else {
+                dockSlots[i].visibility = View.INVISIBLE
+            }
+        }
+    }
+
+    private fun launchDockApp(index: Int) {
+        val pkg = dockPackages.getOrNull(index) ?: return
+        root.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+        try {
+            val launch = packageManager.getLaunchIntentForPackage(pkg)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(launch)
+            }
+        } catch (_: Exception) {
+        }
+        popup = false
+        go(restMode(), cur, 0)
     }
 
     // ---------------------------------------------------------------- state machine
@@ -906,15 +1111,17 @@ class IslandService : AccessibilityService() {
             A_HOT -> (demo and DEMO_HOT) != 0 || hotspotOn
             A_TIMER -> (demo and DEMO_TIMER) != 0 || builtinActive(now) || clockTimerActive()
             A_CHARGE -> (demo and DEMO_CHARGE) != 0 || (pluggedIn && now < chargeUntil)
-            else -> (demo and DEMO_CALL) != 0 || call != null
+            A_CALL -> (demo and DEMO_CALL) != 0 || call != null
+            else -> (demo and DEMO_BT) != 0 || (btDeviceName != null && now < btUntil)
         }
     }
 
     private fun computeActive() =
-        listOf(A_MUSIC, A_NOTIF, A_HOT, A_TIMER, A_CHARGE, A_CALL).filter { presence(it) }
+        listOf(A_MUSIC, A_NOTIF, A_HOT, A_TIMER, A_CHARGE, A_CALL, A_BT).filter { presence(it) }
 
     private fun best(): Int =
-        intArrayOf(A_CALL, A_TIMER, A_MUSIC, A_CHARGE, A_HOT, A_NOTIF).firstOrNull { it in active } ?: active[0]
+        intArrayOf(A_CALL, A_BT, A_TIMER, A_MUSIC, A_CHARGE, A_HOT, A_NOTIF)
+            .firstOrNull { it in active } ?: active[0]
 
     private fun restMode() = if (active.isEmpty()) IDLE else COMPACT
 
@@ -924,11 +1131,12 @@ class IslandService : AccessibilityService() {
         if (!::root.isInitialized) return
         updateDots()
         if (quiet) return
+        if (mode == DOCK && active.isEmpty()) return
         if (active.isEmpty()) {
             if (mode != IDLE) go(IDLE, cur, 0)
             return
         }
-        if (mode == IDLE) {
+        if (mode == IDLE || mode == DOCK) {
             go(COMPACT, best(), 0)
             return
         }
@@ -942,7 +1150,7 @@ class IslandService : AccessibilityService() {
     private fun popUp(a: Int) {
         sync(true)
         if (a !in active) return
-        if (!(mode == EXPANDED && popup)) returnAct = if (mode == IDLE) -1 else cur
+        if (!(mode == EXPANDED && popup)) returnAct = if (mode == IDLE || mode == DOCK) -1 else cur
         popup = true
         val dir = if (cur in active && active.indexOf(a) < active.indexOf(cur)) -1 else 1
         go(EXPANDED, a, dir)
@@ -950,7 +1158,11 @@ class IslandService : AccessibilityService() {
 
     private fun scheduleCollapse() {
         handler.removeCallbacks(collapseRunnable)
-        if (mode != EXPANDED) return
+        if (mode != EXPANDED && mode != DOCK) return
+        if (mode == DOCK) {
+            handler.postDelayed(collapseRunnable, DOCK_HOLD_MS)
+            return
+        }
         // A ringing call stays open until you answer, decline or it stops.
         if (cur == A_CALL && call?.ringing == true && (demo and DEMO_CALL) == 0) return
         handler.postDelayed(collapseRunnable, if (cur == A_MUSIC) MEDIA_HOLD_MS else OTHER_HOLD_MS)
@@ -994,12 +1206,12 @@ class IslandService : AccessibilityService() {
         handler.removeCallbacks(collapseRunnable)
         val oldMode = mode
         val oldAct = cur
-        if (newMode == oldMode && (newMode == IDLE || newAct == oldAct)) {
+        if (newMode == oldMode && (newMode == IDLE || newMode == DOCK || newAct == oldAct)) {
             scheduleCollapse()
             return
         }
         mode = newMode
-        if (newMode != IDLE) cur = newAct
+        if (newMode == COMPACT || newMode == EXPANDED) cur = newAct
 
         val w0 = lp.width
         val h0 = lp.height
@@ -1094,6 +1306,7 @@ class IslandService : AccessibilityService() {
                     finishLayers(layerIndex(mode, cur))
                     if (mode == COMPACT && cur == A_NOTIF) wiggle(cNotifIcon)
                     if (mode == COMPACT && cur == A_CALL) wiggle(cCallIcon)
+                    if (mode == COMPACT && cur == A_BT) pop(cBtIcon)
                 }
             })
             start()
@@ -1132,6 +1345,7 @@ class IslandService : AccessibilityService() {
         bindTimer()
         bindCharge()
         bindCall()
+        bindBluetooth()
     }
 
     private fun buzz() {
@@ -1144,19 +1358,25 @@ class IslandService : AccessibilityService() {
 
     // ---------------------------------------------------------------- notifications
 
+    private fun hasNotifActions(): Boolean {
+        val e = notifs.firstOrNull() ?: return false
+        return e.actions.isNotEmpty()
+    }
+
     fun showNotification(title: CharSequence?, text: CharSequence?) =
-        postNotification("test", title, text, null, null)
+        postNotification("test", title, text, null, null, emptyList())
 
     fun postNotification(
         key: String,
         title: CharSequence?,
         text: CharSequence?,
         icon: Drawable?,
-        intent: PendingIntent?
+        intent: PendingIntent?,
+        actions: List<Notification.Action> = emptyList()
     ) {
         handler.post {
             notifs.removeAll { it.key == key }
-            notifs.add(0, NotifEntry(key, title, text, icon, intent, SystemClock.elapsedRealtime()))
+            notifs.add(0, NotifEntry(key, title, text, icon, intent, actions, SystemClock.elapsedRealtime()))
             while (notifs.size > 5) notifs.removeAt(notifs.size - 1)
             bindNotif()
             handler.removeCallbacks(prune)
@@ -1197,14 +1417,30 @@ class IslandService : AccessibilityService() {
             nIcon.setImageDrawable(e.icon)
             cNotifIcon.setImageDrawable(e.icon?.constantState?.newDrawable(resources)?.mutate() ?: e.icon)
             cNotifCount.text = notifs.size.toString()
+
+            if (e.actions.isNotEmpty()) {
+                nActionRow.visibility = View.VISIBLE
+                for (i in 0..1) {
+                    val act = e.actions.getOrNull(i)
+                    if (act != null) {
+                        nActionBtn[i].text = act.title
+                        nActionBtn[i].visibility = View.VISIBLE
+                    } else {
+                        nActionBtn[i].visibility = View.GONE
+                    }
+                }
+            } else {
+                nActionRow.visibility = View.GONE
+            }
         } else if ((demo and DEMO_NOTIF) != 0) {
             nTitle.text = "Messages"
-            nText.text = "Hey! This is a sample notification."
+            nText.text = "Hey! Are we still on for tonight?"
             nText.visibility = View.VISIBLE
             nMore.visibility = View.GONE
             nIcon.setImageDrawable(null)
             cNotifIcon.setImageDrawable(null)
             cNotifCount.text = "1"
+            nActionRow.visibility = View.GONE
         }
     }
 
@@ -1301,7 +1537,7 @@ class IslandService : AccessibilityService() {
     }
 
     private fun interfaceGuess(ifaces: List<Pair<String, String>>): String? {
-        val re = Regex("^(ap|softap|swlan)\\d*$")
+        val re = Regex("^(ap|softap|swlan)\d*$")
         return ifaces.firstOrNull { re.matches(it.first) }?.first
     }
 
@@ -1309,7 +1545,7 @@ class IslandService : AccessibilityService() {
     private fun countClients(iface: String): Int {
         return try {
             File("/proc/net/arp").readLines().drop(1).count { line ->
-                val p = line.trim().split(Regex("\\s+"))
+                val p = line.trim().split(Regex("\s+"))
                 p.size >= 6 && p[5] == iface && p[2] == "0x2"
             }
         } catch (_: Exception) {
@@ -1317,11 +1553,6 @@ class IslandService : AccessibilityService() {
         }
     }
 
-    /**
-     * 1) the system's SoftAp callback / AP state broadcast (exact, needs permission on some phones)
-     * 2) WifiManager.isWifiApEnabled via reflection
-     * 3) a strict look at network interfaces
-     */
     private fun evaluateHotspot() {
         handler.post {
             val ifaces = listInterfaces()
@@ -1686,6 +1917,103 @@ class IslandService : AccessibilityService() {
         go(restMode(), cur, 0)
     }
 
+    // ---------------------------------------------------------------- bluetooth
+
+    private fun reflectBtBattery(device: BluetoothDevice): Int {
+        return try {
+            val m = BluetoothDevice::class.java.getMethod("getBatteryLevel")
+            val lvl = m.invoke(device) as? Int ?: -1
+            if (lvl in 0..100) lvl else -1
+        } catch (_: Throwable) {
+            -1
+        }
+    }
+
+    private fun safeDeviceName(device: BluetoothDevice?): String? {
+        if (device == null) return null
+        return try {
+            device.name?.takeIf { it.isNotBlank() } ?: device.address
+        } catch (_: SecurityException) {
+            "Bluetooth Device"
+        }
+    }
+
+    private fun onBluetoothBroadcast(i: Intent) {
+        val device: BluetoothDevice? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE)
+        }
+        when (i.action) {
+            BluetoothDevice.ACTION_ACL_CONNECTED -> {
+                val name = safeDeviceName(device) ?: "Bluetooth Audio"
+                val addr = try { device?.address } catch (_: Exception) { null }
+                val bat = if (device != null) reflectBtBattery(device) else -1
+                btDeviceName = name
+                btDeviceAddr = addr
+                btBatteryPct = bat
+                btUntil = SystemClock.elapsedRealtime() + BT_SHOW_MS
+                btStatus = if (bat >= 0) "$name ($bat%)" else name
+                if (::root.isInitialized) {
+                    bindBluetooth()
+                    handler.removeCallbacks(recheck)
+                    handler.postDelayed(recheck, BT_SHOW_MS + 300L)
+                    popUp(A_BT)
+                }
+            }
+            BluetoothDevice.ACTION_ACL_DISCONNECTED -> {
+                val addr = try { device?.address } catch (_: Exception) { null }
+                if (addr == null || addr == btDeviceAddr) {
+                    btDeviceName = null
+                    btDeviceAddr = null
+                    btBatteryPct = -1
+                    btUntil = 0L
+                    btStatus = "disconnected"
+                    sync(false)
+                }
+            }
+            ACTION_BT_BATTERY_CHANGED -> {
+                val lvl = i.getIntExtra(EXTRA_BT_BATTERY_LEVEL, -1)
+                val addr = try { device?.address } catch (_: Exception) { null }
+                if (lvl in 0..100 && (addr == null || addr == btDeviceAddr || btDeviceName != null)) {
+                    btBatteryPct = lvl
+                    if (btDeviceName == null) btDeviceName = safeDeviceName(device) ?: "Bluetooth Device"
+                    btStatus = "${btDeviceName ?: "Device"} ($lvl%)"
+                    if (::root.isInitialized) bindBluetooth()
+                }
+            }
+        }
+    }
+
+    private fun bindBluetooth() {
+        if (!::root.isInitialized) return
+        val demoOnly = (demo and DEMO_BT) != 0 && btDeviceName == null
+        val name = if (demoOnly) "AirPods Pro" else (btDeviceName ?: return)
+        val bat = if (demoOnly) 86 else btBatteryPct
+        btName.text = name
+        if (bat in 0..100) {
+            btSub.text = "Connected · $bat% battery"
+            cBtText.text = "$bat%"
+            btBatt.level = bat
+            btBatt.charging = false
+            btBatt.visibility = View.VISIBLE
+        } else {
+            btSub.text = "Connected"
+            cBtText.text = "BT"
+            btBatt.visibility = View.GONE
+        }
+    }
+
+    private fun openBluetoothSettings() {
+        try {
+            startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        } catch (_: Exception) {
+        }
+        popup = false
+        go(restMode(), cur, 0)
+    }
+
     // ---------------------------------------------------------------- demos
 
     fun demoMedia() = demoShow(DEMO_MUSIC, A_MUSIC)
@@ -1693,8 +2021,16 @@ class IslandService : AccessibilityService() {
     fun demoTimer() = demoShow(DEMO_TIMER, A_TIMER)
     fun demoCharge() = demoShow(DEMO_CHARGE, A_CHARGE)
     fun demoCall() = demoShow(DEMO_CALL, A_CALL)
+    fun demoBluetooth() = demoShow(DEMO_BT, A_BT)
+    fun demoDock() {
+        handler.post {
+            bindDockApps()
+            popup = false
+            go(DOCK, cur, 0)
+        }
+    }
     fun demoAll() = demoShow(
-        DEMO_MUSIC or DEMO_NOTIF or DEMO_HOT or DEMO_TIMER or DEMO_CHARGE or DEMO_CALL, A_MUSIC
+        DEMO_MUSIC or DEMO_NOTIF or DEMO_HOT or DEMO_TIMER or DEMO_CHARGE or DEMO_CALL or DEMO_BT, A_MUSIC
     )
 
     private fun demoShow(bits: Int, first: Int) {

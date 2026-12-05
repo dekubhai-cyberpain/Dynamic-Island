@@ -7,6 +7,7 @@ import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.Path
 import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.VelocityTracker
 import android.view.View
@@ -217,13 +218,12 @@ class SeekView(ctx: Context) : View(ctx) {
     }
 }
 
-
 /** Damped spring curve (0..1, overshoots) used for the bouncy morphing. */
 class Spring(private val zeta: Float, private val omega: Float) {
     fun at(f: Float): Float {
         if (f >= 1f) return 1f
         if (f <= 0f) return 0f
-        val t = f // f is already 0..1 over the animation; omega is tuned for that range
+        val t = f
         val wd = omega * sqrt(1f - zeta * zeta)
         val e = exp(-zeta * omega * t)
         return 1f - e * (cos(wd * t) + (zeta * omega / wd) * sin(wd * t))
@@ -264,6 +264,55 @@ class HotspotView(ctx: Context) : View(ctx) {
     }
 }
 
+/** Crisp Bluetooth rune icon drawn by hand inside a circular badge or standalone. */
+class BluetoothView(ctx: Context) : View(ctx) {
+    var color = Color.rgb(75, 165, 255)
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    var badge = false
+        set(v) {
+            field = v
+            invalidate()
+        }
+
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val path = Path()
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val m = min(w, h)
+        if (badge) {
+            bgPaint.color = Color.argb(45, Color.red(color), Color.green(color), Color.blue(color))
+            c.drawCircle(w / 2f, h / 2f, m / 2f, bgPaint)
+        }
+        val s = if (badge) m * 0.56f else m * 0.78f
+        val cx = w / 2f
+        val cy = h / 2f
+        val halfH = s * 0.46f
+        val halfW = s * 0.28f
+        linePaint.color = color
+        linePaint.strokeWidth = (s * 0.11f).coerceAtLeast(2f)
+
+        path.reset()
+        path.moveTo(cx - halfW, cy - halfH * 0.45f)
+        path.lineTo(cx + halfW, cy + halfH * 0.45f)
+        path.lineTo(cx, cy + halfH)
+        path.lineTo(cx, cy - halfH)
+        path.lineTo(cx + halfW, cy - halfH * 0.45f)
+        path.lineTo(cx - halfW, cy + halfH * 0.45f)
+        c.drawPath(path, linePaint)
+    }
+}
+
 /** Page dots shown under an expanded card when there is more than one card. */
 class DotsView(ctx: Context) : View(ctx) {
     private var count = 0
@@ -299,33 +348,57 @@ class DotsView(ctx: Context) : View(ctx) {
 
 /**
  * Root container. Detects horizontal swipes (switch card), vertical swipes (expand / collapse),
- * taps, and press feedback. Children such as buttons and the seek bar still get their own touches.
+ * taps, long-presses (quick-launch dock), and press feedback.
  */
 class SwipeFrame(ctx: Context) : FrameLayout(ctx) {
     var onDrag: ((Float) -> Unit)? = null
     var onRelease: ((Float, Float) -> Unit)? = null
     var onVertical: ((Boolean) -> Unit)? = null
     var onPress: ((Boolean) -> Unit)? = null
+    var onLongPress: (() -> Unit)? = null
 
     private val slop = ViewConfiguration.get(ctx).scaledTouchSlop
+    private val longPressTimeout = ViewConfiguration.getLongPressTimeout().toLong()
     private var downX = 0f
     private var downY = 0f
     private var axis = 0 // 0 = undecided, 1 = horizontal, 2 = vertical
+    private var longPressed = false
     private var tracker: VelocityTracker? = null
+
+    private val longPressRunnable = Runnable {
+        if (axis == 0 && !longPressed) {
+            longPressed = true
+            performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+            onPress?.invoke(false)
+            onLongPress?.invoke()
+        }
+    }
+
+    private fun cancelLongPressTimer() {
+        removeCallbacks(longPressRunnable)
+    }
 
     private fun begin(e: MotionEvent) {
         downX = e.x
         downY = e.y
         axis = 0
+        longPressed = false
         tracker?.recycle()
         tracker = VelocityTracker.obtain().also { it.addMovement(e) }
+        cancelLongPressTimer()
+        postDelayed(longPressRunnable, longPressTimeout)
     }
 
     private fun decide(e: MotionEvent) {
         val dx = e.x - downX
         val dy = e.y - downY
-        if (abs(dx) > slop && abs(dx) > abs(dy)) axis = 1
-        else if (abs(dy) > slop && abs(dy) > abs(dx)) axis = 2
+        if (abs(dx) > slop && abs(dx) > abs(dy)) {
+            axis = 1
+            cancelLongPressTimer()
+        } else if (abs(dy) > slop && abs(dy) > abs(dx)) {
+            axis = 2
+            cancelLongPressTimer()
+        }
     }
 
     override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
@@ -336,6 +409,7 @@ class SwipeFrame(ctx: Context) : FrameLayout(ctx) {
                 if (axis == 0) decide(e)
                 if (axis != 0) return true
             }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> cancelLongPressTimer()
         }
         return false
     }
@@ -349,26 +423,32 @@ class SwipeFrame(ctx: Context) : FrameLayout(ctx) {
             MotionEvent.ACTION_MOVE -> {
                 tracker?.addMovement(e)
                 if (axis == 0) decide(e)
-                if (axis == 1) onDrag?.invoke(e.x - downX)
+                if (axis == 1 && !longPressed) onDrag?.invoke(e.x - downX)
             }
             MotionEvent.ACTION_UP -> {
+                cancelLongPressTimer()
                 tracker?.addMovement(e)
                 tracker?.computeCurrentVelocity(1000)
                 val vx = tracker?.xVelocity ?: 0f
                 val dx = e.x - downX
                 val dy = e.y - downY
                 onPress?.invoke(false)
-                when (axis) {
-                    1 -> onRelease?.invoke(dx, vx)
-                    2 -> if (abs(dy) > slop * 2) onVertical?.invoke(dy < 0)
-                    else -> performClick()
+                if (!longPressed) {
+                    when (axis) {
+                        1 -> onRelease?.invoke(dx, vx)
+                        2 -> if (abs(dy) > slop * 2) onVertical?.invoke(dy < 0)
+                        else -> performClick()
+                    }
                 }
                 axis = 0
+                longPressed = false
             }
             MotionEvent.ACTION_CANCEL -> {
+                cancelLongPressTimer()
                 onPress?.invoke(false)
-                if (axis == 1) onRelease?.invoke(0f, 0f)
+                if (axis == 1 && !longPressed) onRelease?.invoke(0f, 0f)
                 axis = 0
+                longPressed = false
             }
         }
         return true
@@ -458,7 +538,15 @@ class BatteryView(ctx: Context) : View(ctx) {
         paint.color = fillColor
         val pad = stroke * 1.8f
         val fillRight = left + pad + (right - left - pad * 2) * (level / 100f)
-        c.drawRoundRect(left + pad, top + pad, fillRight.coerceAtLeast(left + pad + 1f), bottom - pad, radius * 0.5f, radius * 0.5f, paint)
+        c.drawRoundRect(
+            left + pad,
+            top + pad,
+            fillRight.coerceAtLeast(left + pad + 1f),
+            bottom - pad,
+            radius * 0.5f,
+            radius * 0.5f,
+            paint
+        )
 
         if (charging) {
             val bw = right - left

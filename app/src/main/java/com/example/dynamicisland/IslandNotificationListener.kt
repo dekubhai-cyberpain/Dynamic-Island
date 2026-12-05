@@ -73,6 +73,14 @@ class IslandNotificationListener : NotificationListenerService() {
         return p.contains("clock") || p.contains("alarm") || p.contains("timer") || p.contains("stopwatch")
     }
 
+    private fun isAppAllowed(pkg: String): Boolean {
+        val prefs = getSharedPreferences("island", MODE_PRIVATE)
+        val filterMode = prefs.getString("notif_filter_mode", "all") ?: "all"
+        if (filterMode != "selected") return true
+        val allowed = prefs.getStringSet("allowed_apps", emptySet()) ?: emptySet()
+        return pkg in allowed
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         val n = sbn.notification
         if (sbn.packageName == packageName) return
@@ -100,12 +108,17 @@ class IslandNotificationListener : NotificationListenerService() {
             return
         }
 
-        // ---- everything else
+        // ---- everything else (filtered by per-app preference)
         if (sbn.isOngoing) return
         if (n.category == Notification.CATEGORY_TRANSPORT) return
         if ((n.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         if (title.isNullOrBlank() && text.isNullOrBlank()) return
-        IslandService.instance?.postNotification(sbn.key, title, text, loadIcon(n), n.contentIntent)
+        if (!isAppAllowed(sbn.packageName)) return
+
+        val actions = n.actions?.filter { it.actionIntent != null && !it.title.isNullOrBlank() } ?: emptyList()
+        IslandService.instance?.postNotification(
+            sbn.key, title, text, loadIcon(n), n.contentIntent, actions
+        )
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {
