@@ -1301,7 +1301,7 @@ class IslandService : AccessibilityService() {
     }
 
     private fun interfaceGuess(ifaces: List<Pair<String, String>>): String? {
-        val re = Regex("^(ap|softap|swlan)\\d*$")
+        val re = Regex("^(ap|softap|swlan)\d*$")
         return ifaces.firstOrNull { re.matches(it.first) }?.first
     }
 
@@ -1309,7 +1309,7 @@ class IslandService : AccessibilityService() {
     private fun countClients(iface: String): Int {
         return try {
             File("/proc/net/arp").readLines().drop(1).count { line ->
-                val p = line.trim().split(Regex("\\s+"))
+                val p = line.trim().split(Regex("\s+"))
                 p.size >= 6 && p[5] == iface && p[2] == "0x2"
             }
         } catch (_: Exception) {
@@ -1368,7 +1368,7 @@ class IslandService : AccessibilityService() {
         val elapsed = (SystemClock.elapsedRealtime() - hotspotSince).coerceAtLeast(0L)
         val time = fmtLong(elapsed)
         hSub.text = if (hotspotClients > 0) {
-            "$hotspotClients device${if (hotspotClients > 1) "s" else ""} \u00B7 $time"
+            "$hotspotClients device${if (hotspotClients > 1) "s" else ""} · $time"
         } else {
             "Active for $time"
         }
@@ -1592,7 +1592,7 @@ class IslandService : AccessibilityService() {
                 }
             }
         }
-        chSub.text = parts.joinToString(" \u00B7 ")
+        chSub.text = parts.joinToString(" · ")
     }
 
     // ---------------------------------------------------------------- calls
@@ -1627,7 +1627,66 @@ class IslandService : AccessibilityService() {
             else -> CALL_GRAY
         }
     }
-// ---------------------------------------------------------------- demos
+
+    private fun bindCall() {
+        if (!::root.isInitialized) return
+        val c = call
+        if (c != null) {
+            callName.text = c.name ?: "Unknown caller"
+            callIcon.setImageDrawable(c.icon)
+            cCallIcon.setImageDrawable(c.icon?.constantState?.newDrawable(resources)?.mutate() ?: c.icon)
+            for (i in 0..1) {
+                val a = c.actions.getOrNull(i)
+                if (a != null) {
+                    callBtn[i].text = a.title
+                    setPillColor(callBtn[i], actionColor(a.title))
+                    callBtn[i].visibility = View.VISIBLE
+                } else {
+                    callBtn[i].visibility = View.GONE
+                }
+            }
+        } else if ((demo and DEMO_CALL) != 0) {
+            callName.text = "Alex Morgan"
+            callIcon.setImageDrawable(null)
+            cCallIcon.setImageDrawable(null)
+            callBtn[0].text = "Decline"
+            setPillColor(callBtn[0], CALL_RED)
+            callBtn[1].text = "Answer"
+            setPillColor(callBtn[1], CALL_GREEN)
+            callBtn[0].visibility = View.VISIBLE
+            callBtn[1].visibility = View.VISIBLE
+        }
+        bindCallTime()
+    }
+
+    private fun bindCallTime() {
+        if (!::root.isInitialized) return
+        val c = call
+        if (c != null) {
+            if (c.ringing) {
+                callStatus.text = "Incoming call"
+                cCallText.text = "Call"
+            } else {
+                val t = fmtLong((System.currentTimeMillis() - c.whenMs).coerceAtLeast(0L))
+                callStatus.text = "Ongoing call · $t"
+                cCallText.text = t
+            }
+        } else if ((demo and DEMO_CALL) != 0) {
+            callStatus.text = "Incoming call"
+            cCallText.text = "Call"
+        }
+    }
+
+    private fun openCallApp() {
+        try {
+            call?.intent?.send()
+        } catch (_: Exception) {
+        }
+        popup = false
+        go(restMode(), cur, 0)
+    }
+
+    // ---------------------------------------------------------------- demos
 
     fun demoMedia() = demoShow(DEMO_MUSIC, A_MUSIC)
     fun demoHotspot() = demoShow(DEMO_HOT, A_HOT)
