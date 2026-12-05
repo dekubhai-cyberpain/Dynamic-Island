@@ -988,29 +988,32 @@ class IslandService : AccessibilityService() {
     }
 
     private fun onIslandLongPress() {
-        if (mode == IDLE) {
+        if (mode != DOCK) {
             bindDockApps()
             popup = false
             go(DOCK, cur, 0)
-        } else if (mode == COMPACT) {
-            popup = false
-            go(EXPANDED, cur, 0)
         }
     }
 
     private fun onVertical(up: Boolean) {
         popup = false
-        if (!up && mode == COMPACT) go(EXPANDED, cur, 0)
-        else if (up && (mode == EXPANDED || mode == DOCK)) go(restMode(), cur, 0)
+        if (!up && mode == COMPACT) {
+            go(EXPANDED, cur, 0)
+        } else if (up && mode == EXPANDED && cur == A_NOTIF && (notifs.isNotEmpty() || (demo and DEMO_NOTIF) != 0)) {
+            dismissCurrentNotification(0f)
+        } else if (up && (mode == EXPANDED || mode == DOCK)) {
+            go(restMode(), cur, 0)
+        }
     }
 
     private fun dragBy(dx: Float) {
         if (mode == IDLE || mode == DOCK || animator?.isRunning == true) return
         val l = layerFor(mode, cur) ?: return
         handler.removeCallbacks(collapseRunnable)
-        if (active.size > 1) {
-            l.translationX = dx * 0.6f
-            l.alpha = (1f - abs(dx) / dp(240)).coerceIn(0.35f, 1f)
+        val canDismissNotif = active.size == 1 && cur == A_NOTIF && (notifs.isNotEmpty() || (demo and DEMO_NOTIF) != 0)
+        if (active.size > 1 || canDismissNotif) {
+            l.translationX = dx * 0.65f
+            l.alpha = (1f - abs(dx) / dp(220)).coerceIn(0.25f, 1f)
         } else {
             l.translationX = dx * 0.2f
         }
@@ -1020,14 +1023,19 @@ class IslandService : AccessibilityService() {
         val l = layerFor(mode, cur)
         val flick = abs(vx) > dp(450)
         val far = abs(dx) > dp(56)
-        if (mode != IDLE && mode != DOCK && active.size > 1 && (far || (flick && abs(dx) > dp(12)))) {
+        if (mode != IDLE && mode != DOCK && (far || (flick && abs(dx) > dp(12)))) {
             val d = if (flick) vx else dx
-            val dir = if (d < 0) 1 else -1 // swipe left -> next card
-            val next = active.indexOf(cur) + dir
-            if (next in active.indices) {
-                popup = false
-                root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                go(mode, active[next], dir)
+            if (active.size > 1) {
+                val dir = if (d < 0) 1 else -1 // swipe left -> next card
+                val next = active.indexOf(cur) + dir
+                if (next in active.indices) {
+                    popup = false
+                    root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                    go(mode, active[next], dir)
+                    return
+                }
+            } else if (cur == A_NOTIF && (notifs.isNotEmpty() || (demo and DEMO_NOTIF) != 0)) {
+                dismissCurrentNotification(if (d < 0) -1f else 1f)
                 return
             }
         }
@@ -1131,12 +1139,12 @@ class IslandService : AccessibilityService() {
         if (!::root.isInitialized) return
         updateDots()
         if (quiet) return
-        if (mode == DOCK && active.isEmpty()) return
+        if (mode == DOCK) return
         if (active.isEmpty()) {
             if (mode != IDLE) go(IDLE, cur, 0)
             return
         }
-        if (mode == IDLE || mode == DOCK) {
+        if (mode == IDLE) {
             go(COMPACT, best(), 0)
             return
         }
@@ -1315,7 +1323,9 @@ class IslandService : AccessibilityService() {
     }
 
     private fun updateEq() {
-        eq.running = isPlaying()
+        val playing = isPlaying() || ((demo and DEMO_MUSIC) != 0 && !hasMedia)
+        eq.running = playing
+        if (::seek.isInitialized) seek.playing = playing
     }
 
     private fun wiggle(v: View) {
@@ -1451,6 +1461,46 @@ class IslandService : AccessibilityService() {
         }
         popup = false
         go(restMode(), cur, 0)
+    }
+
+    private fun dismissCurrentNotification(slideDir: Float) {
+        root.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+        val l = layerFor(mode, A_NOTIF)
+        val finishDismiss = {
+            if (notifs.isNotEmpty()) {
+                notifs.removeAt(0)
+            } else if ((demo and DEMO_NOTIF) != 0) {
+                demo = demo and DEMO_NOTIF.inv()
+            }
+            popup = false
+            returnAct = -1
+            if (l != null) {
+                l.translationX = 0f
+                l.alpha = 1f
+            }
+            if (notifs.isNotEmpty()) {
+                bindNotif()
+                if (l != null) {
+                    l.alpha = 0f
+                    l.translationX = dp(24).toFloat()
+                    l.animate().alpha(1f).translationX(0f).setDuration(240L).start()
+                }
+                scheduleCollapse()
+            } else {
+                bindNotif()
+                sync(false)
+            }
+        }
+        if (l != null && slideDir != 0f) {
+            l.animate()
+                .translationX(slideDir * dp(180))
+                .alpha(0f)
+                .setDuration(190L)
+                .withEndAction { finishDismiss() }
+                .start()
+        } else {
+            finishDismiss()
+        }
     }
 
     // ---------------------------------------------------------------- hotspot
@@ -2122,6 +2172,12 @@ class IslandService : AccessibilityService() {
         if (btnPlay.type != newType) {
             btnPlay.type = newType
             pop(btnPlay)
+            mediaArt.animate().cancel()
+            val targetArtScale = if (playing) 1f else 0.92f
+            mediaArt.animate().scaleX(targetArtScale).scaleY(targetArtScale)
+                .setDuration(280L)
+                .setInterpolator(OvershootInterpolator(1.8f))
+                .start()
         }
         updateEq()
     }

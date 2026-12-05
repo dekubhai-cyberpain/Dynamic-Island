@@ -153,7 +153,7 @@ class EqView(ctx: Context) : View(ctx) {
     }
 }
 
-/** Thin draggable progress bar. */
+/** Draggable progress bar with an animated live audio waveform on the played track. */
 class SeekView(ctx: Context) : View(ctx) {
     var progress = 0f
         set(v) {
@@ -167,31 +167,107 @@ class SeekView(ctx: Context) : View(ctx) {
             invalidate()
         }
 
+    var playing = false
+        set(v) {
+            if (field != v) {
+                field = v
+                invalidate()
+            }
+        }
+
     var dragging = false
         private set
 
     var onScrub: ((Float) -> Unit)? = null
     var onSeek: ((Float) -> Unit)? = null
 
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val wavePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val wavePath = Path()
     private val d = resources.displayMetrics.density
+    private var waveAmpScale = 0f
 
     override fun onDraw(c: Canvas) {
-        val th = (if (dragging) 6f else 4f) * d
+        val th = (if (dragging) 4.5f else 3.2f) * d
         val cy = height / 2f
-        val pad = 7f * d
+        val pad = 8f * d
         val left = pad
         val right = width - pad
-        paint.color = Color.argb(70, 255, 255, 255)
-        c.drawRoundRect(left, cy - th / 2f, right, cy + th / 2f, th / 2f, th / 2f, paint)
+        if (right <= left) return
+
         val x = left + (right - left) * progress
-        paint.color = accent
-        c.drawRoundRect(left, cy - th / 2f, x, cy + th / 2f, th / 2f, th / 2f, paint)
-        if (dragging) c.drawCircle(x, cy, 7f * d, paint)
+
+        // Smoothly damp or grow waveform amplitude when pausing/playing
+        val targetAmp = if (playing) 1f else 0f
+        waveAmpScale += (targetAmp - waveAmpScale) * 0.18f
+        if (abs(targetAmp - waveAmpScale) < 0.01f) waveAmpScale = targetAmp
+
+        // Unplayed track ahead of playhead
+        trackPaint.strokeWidth = th
+        trackPaint.color = Color.argb(65, 255, 255, 255)
+        if (x < right) {
+            c.drawLine(x, cy, right, cy, trackPaint)
+        }
+
+        // Played portion: animated dual-harmonic waveform when active, flat line when paused
+        wavePaint.strokeWidth = th
+        wavePaint.color = accent
+        if (x > left) {
+            if (waveAmpScale > 0.02f) {
+                val maxAmp = (if (dragging) 5.2f else 3.8f) * d * waveAmpScale
+                val t = SystemClock.uptimeMillis() / 1000f
+                val step = 2f * d
+                wavePath.reset()
+                var px = left
+                var first = true
+                while (px <= x) {
+                    val distFromEnds = min(px - left, x - px)
+                    val edgeTaper = (distFromEnds / (10f * d)).coerceIn(0f, 1f)
+                    val w1 = sin((px / (7.5f * d)) - t * 6.5f)
+                    val w2 = 0.45f * sin((px / (3.8f * d)) + t * 4.2f)
+                    val py = cy + (w1 + w2) * 0.7f * maxAmp * edgeTaper
+                    if (first) {
+                        wavePath.moveTo(px, py)
+                        first = false
+                    } else {
+                        wavePath.lineTo(px, py)
+                    }
+                    px += step
+                }
+                wavePath.lineTo(x, cy)
+                c.drawPath(wavePath, wavePaint)
+            } else {
+                c.drawLine(left, cy, x, cy, wavePaint)
+            }
+        }
+
+        // Playhead thumb pill/dot with subtle glow
+        val thumbR = (if (dragging) 6.5f else 4.2f) * d
+        dotPaint.color = Color.argb(65, Color.red(accent), Color.green(accent), Color.blue(accent))
+        c.drawCircle(x, cy, thumbR + 2.5f * d, dotPaint)
+        dotPaint.color = Color.WHITE
+        c.drawCircle(x, cy, thumbR, dotPaint)
+
+        if (playing || abs(targetAmp - waveAmpScale) > 0.01f) {
+            postInvalidateOnAnimation()
+        }
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (isVisible && playing) postInvalidateOnAnimation()
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        val pad = 7f * d
+        val pad = 8f * d
         val frac = ((e.x - pad) / (width - 2 * pad)).coerceIn(0f, 1f)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
