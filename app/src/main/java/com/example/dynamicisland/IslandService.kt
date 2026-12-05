@@ -1537,7 +1537,7 @@ class IslandService : AccessibilityService() {
     }
 
     private fun interfaceGuess(ifaces: List<Pair<String, String>>): String? {
-        val re = Regex("^(ap|softap|swlan)\d*$")
+        val re = Regex("^(ap|softap|swlan)\\d*$")
         return ifaces.firstOrNull { re.matches(it.first) }?.first
     }
 
@@ -1545,7 +1545,7 @@ class IslandService : AccessibilityService() {
     private fun countClients(iface: String): Int {
         return try {
             File("/proc/net/arp").readLines().drop(1).count { line ->
-                val p = line.trim().split(Regex("\s+"))
+                val p = line.trim().split(Regex("\\s+"))
                 p.size >= 6 && p[5] == iface && p[2] == "0x2"
             }
         } catch (_: Exception) {

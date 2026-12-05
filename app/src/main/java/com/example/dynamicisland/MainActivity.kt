@@ -688,10 +688,8 @@ class MainActivity : Activity() {
 
         diagText.text = buildString {
             append("Media sessions: ${IslandNotificationListener.sessionCount}")
-            append("  ·  Last track: ${IslandNotificationListener.lastTitle ?: "none"}
-")
-            append("Hotspot: ${IslandService.hotspotStatus} (${IslandService.softApInfo})
-")
+            append("  \u00B7  Last track: ${IslandNotificationListener.lastTitle ?: "none"}\n")
+            append("Hotspot: ${IslandService.hotspotStatus} (${IslandService.softApInfo})\n")
             append("Bluetooth: ${IslandService.btStatus}")
         }
     }
