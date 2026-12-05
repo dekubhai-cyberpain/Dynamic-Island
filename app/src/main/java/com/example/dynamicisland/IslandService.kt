@@ -1627,14 +1627,217 @@ class IslandService : AccessibilityService() {
             else -> CALL_GRAY
         }
     }
+// ---------------------------------------------------------------- demos
 
-    private fun bindCall() {
-        if (!::root.isInitialized) return
-        val c = call
-        if (c != null) {
-            callName.text = c.name ?: "Unknown caller"
-            callIcon.setImageDrawable(c.icon)
-            cCallIcon.setImageDrawable(c.icon?.constantState?.newDrawable(resources)?.mutate() ?: c.icon)
-            for (i in 0..1) {
-                val a = c.actions.getOrNull(i)
-                if (a != null) {
+    fun demoMedia() = demoShow(DEMO_MUSIC, A_MUSIC)
+    fun demoHotspot() = demoShow(DEMO_HOT, A_HOT)
+    fun demoTimer() = demoShow(DEMO_TIMER, A_TIMER)
+    fun demoCharge() = demoShow(DEMO_CHARGE, A_CHARGE)
+    fun demoCall() = demoShow(DEMO_CALL, A_CALL)
+    fun demoAll() = demoShow(
+        DEMO_MUSIC or DEMO_NOTIF or DEMO_HOT or DEMO_TIMER or DEMO_CHARGE or DEMO_CALL, A_MUSIC
+    )
+
+    private fun demoShow(bits: Int, first: Int) {
+        handler.post {
+            demo = demo or bits
+            if ((bits and DEMO_MUSIC) != 0 && !hasMedia) {
+                mediaTitle.text = "Your song title goes here"
+                mediaArtist.text = "Artist name"
+                timeNow.text = "1:24"
+                timeTotal.text = "3:25"
+                seek.progress = 0.41f
+                seekRow.visibility = View.VISIBLE
+                btnPlay.type = IconView.Type.PAUSE
+            }
+            if ((bits and DEMO_HOT) != 0 && !hotspotOn) hotspotSince = SystemClock.elapsedRealtime() - 754_000L
+            bindAll()
+            popUp(first)
+            handler.removeCallbacks(demoEnd)
+            handler.postDelayed(demoEnd, 25_000L)
+        }
+    }
+
+    // ---------------------------------------------------------------- media
+
+    private val mediaCb = object : MediaController.Callback() {
+        override fun onMetadataChanged(metadata: MediaMetadata?) = refreshMedia(true)
+        override fun onPlaybackStateChanged(state: PlaybackState?) = onPlayStateChanged()
+        override fun onSessionDestroyed() = attachController(null)
+    }
+
+    fun attachController(c: MediaController?) {
+        handler.post {
+            if (c?.sessionToken == controller?.sessionToken) return@post
+            controller?.unregisterCallback(mediaCb)
+            controller = c
+            shownKey = null
+            c?.registerCallback(mediaCb, handler)
+            refreshMedia(true)
+        }
+    }
+
+    private fun isPlaying() = controller?.playbackState?.state == PlaybackState.STATE_PLAYING
+
+    private fun refreshMedia(announce: Boolean) {
+        val c = controller
+        val meta = c?.metadata
+        val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
+        if (c == null || meta == null || title.isNullOrBlank()) {
+            hasMedia = false
+            sync(false)
+            return
+        }
+        val artist = meta.getString(MediaMetadata.METADATA_KEY_ARTIST)
+            ?: meta.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST)
+            ?: ""
+        hasMedia = true
+        IslandNotificationListener.lastTitle = title
+        mediaTitle.text = title
+        mediaArtist.text = artist
+        durationMs = meta.getLong(MediaMetadata.METADATA_KEY_DURATION)
+
+        val key = "$title|$artist"
+        loadArt(meta, key)
+        refreshPlayUi()
+
+        if (announce && key != shownKey) {
+            shownKey = key
+            pop(mediaArt)
+            popUp(A_MUSIC)
+        } else {
+            sync(false)
+        }
+    }
+
+    private fun onPlayStateChanged() {
+        refreshPlayUi()
+        if (hasMedia) sync(false)
+    }
+
+    private fun refreshPlayUi() {
+        val playing = isPlaying()
+        if (playing) {
+            lastPlayingAt = SystemClock.elapsedRealtime()
+        } else {
+            handler.removeCallbacks(recheck)
+            handler.postDelayed(recheck, PAUSE_GRACE_MS + 1000L)
+        }
+        val newType = if (playing) IconView.Type.PAUSE else IconView.Type.PLAY
+        if (btnPlay.type != newType) {
+            btnPlay.type = newType
+            pop(btnPlay)
+        }
+        updateEq()
+    }
+
+    private fun togglePlay() {
+        controller?.let { c ->
+            if (isPlaying()) c.transportControls.pause() else c.transportControls.play()
+        }
+        scheduleCollapse()
+    }
+
+    private fun openMediaApp() {
+        try {
+            controller?.sessionActivity?.send()
+        } catch (_: Exception) {
+        }
+        popup = false
+        go(restMode(), cur, 0)
+    }
+
+    private fun currentPositionMs(): Long {
+        val ps = controller?.playbackState ?: return 0L
+        var pos = ps.position
+        if (ps.state == PlaybackState.STATE_PLAYING) {
+            pos += ((SystemClock.elapsedRealtime() - ps.lastPositionUpdateTime) * ps.playbackSpeed).toLong()
+        }
+        return pos.coerceAtLeast(0L)
+    }
+
+    private fun updateProgress() {
+        if (controller == null) return
+        val has = durationMs > 0
+        seekRow.visibility = if (has) View.VISIBLE else View.INVISIBLE
+        if (!has || seek.dragging) return
+        val pos = currentPositionMs().coerceIn(0L, durationMs)
+        seek.progress = pos.toFloat() / durationMs
+        timeNow.text = fmt(pos)
+        timeTotal.text = fmt(durationMs)
+    }
+
+    private fun fmt(ms: Long): String {
+        val s = ms / 1000
+        return "%d:%02d".format(s / 60, s % 60)
+    }
+
+    private fun fmtLong(ms: Long): String {
+        val s = (ms / 1000).coerceAtLeast(0L)
+        val h = s / 3600
+        val m = (s % 3600) / 60
+        val sec = s % 60
+        return if (h > 0) "%d:%02d:%02d".format(h, m, sec) else "%d:%02d".format(m, sec)
+    }
+
+    // ---------------------------------------------------------------- album art
+
+    private fun loadArt(meta: MediaMetadata, key: String) {
+        if (key != artKey) {
+            artKey = key
+            setArt(null) // new track: clear the old cover first
+        }
+        val bmp = meta.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_ART)
+            ?: meta.getBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON)
+        if (bmp != null) {
+            setArt(bmp)
+            return
+        }
+        val uriStr = listOf(
+            MediaMetadata.METADATA_KEY_ALBUM_ART_URI,
+            MediaMetadata.METADATA_KEY_ART_URI,
+            MediaMetadata.METADATA_KEY_DISPLAY_ICON_URI
+        ).firstNotNullOfOrNull { meta.getString(it) } ?: return
+        val uri = Uri.parse(uriStr)
+        if (uri.scheme != "content" && uri.scheme != "file") return
+        Thread {
+            try {
+                val b = contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                if (b != null) handler.post { if (artKey == key) setArt(b) }
+            } catch (_: Exception) {
+            }
+        }.start()
+    }
+
+    private fun setArt(b: Bitmap?) {
+        compactArt.setImageBitmap(b)
+        mediaArt.setImageBitmap(b)
+        val accent = if (b != null) accentFrom(b) else Color.WHITE
+        eq.color = accent
+        seek.accent = accent
+    }
+
+    /** Averages the cover and boosts it into a bright accent colour. */
+    private fun accentFrom(b: Bitmap): Int {
+        return try {
+            val s = Bitmap.createScaledBitmap(b, 8, 8, true)
+            var r = 0L
+            var g = 0L
+            var bl = 0L
+            for (x in 0 until 8) for (y in 0 until 8) {
+                val p = s.getPixel(x, y)
+                r += Color.red(p)
+                g += Color.green(p)
+                bl += Color.blue(p)
+            }
+            val hsv = FloatArray(3)
+            Color.RGBToHSV((r / 64).toInt(), (g / 64).toInt(), (bl / 64).toInt(), hsv)
+            if (hsv[1] > 0.15f) hsv[1] = hsv[1].coerceIn(0.5f, 0.95f)
+            hsv[2] = maxOf(hsv[2], 0.85f)
+            Color.HSVToColor(hsv)
+        } catch (_: Exception) {
+            Color.WHITE
+        }
+    }
+}
